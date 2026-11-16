@@ -25,7 +25,7 @@ from .accounts import load_targets
 from .watch import WatchFolder, complete_video, eligible
 from .runtime_identity import source_fingerprint
 from .phone_space import ensure_room, free_bytes
-from . import usb_copy
+from . import taught_taps, usb_copy
 from . import cloud_sync, edits_cleanup, link_supervisor, phone_link, phone_lock, receipt_sweep, release_run, setup_check, timezones
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -1292,6 +1292,23 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, phone_inspection())
         elif path == "/api/phone-action":
             self._json(200, phone_action_status())
+        elif path == "/api/failures/latest":
+            self._json(200, {"failure": taught_taps.latest_failure(STATE)})
+        elif match := re.fullmatch(r"/api/failures/([^/]+)/screen\.png", path):
+            image = taught_taps.failure_screen(STATE, match[1])
+            if image is None:
+                self.send_error(404)
+                return
+            body = image.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(body)
+        elif path == "/api/taught-taps":
+            self._json(200, {"taps": taught_taps.listing(STATE)})
         elif path == "/api/source-files":
             self._json(200, local_video_files())
         elif path == "/api/sidetap":
@@ -1309,6 +1326,17 @@ class Handler(BaseHTTPRequestHandler):
         if not self._trusted_request():
             return
         path = urlsplit(self.path).path
+        if path == "/api/taught-taps":
+            try:
+                body = self._body()
+                keys = (body.get("flow"), body.get("stage"), body.get("label"))
+                if body.get("x") is None and body.get("y") is None:
+                    self._json(200, {"removed": taught_taps.forget(STATE, *keys)})
+                else:
+                    self._json(201, {"tap": taught_taps.record(STATE, *keys, body.get("x"), body.get("y"))})
+            except (ValueError, json.JSONDecodeError) as exc:
+                self._json(400, {"error": str(exc)})
+            return
         if path == "/api/import-path":
             try:
                 value = self._body().get("path")

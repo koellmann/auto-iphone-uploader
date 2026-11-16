@@ -21,7 +21,7 @@ from pathlib import Path
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from video_drop import phone_lock, phone_space, usb_copy  # noqa: E402
+from video_drop import failure_capture, phone_lock, phone_space, taught_taps, usb_copy  # noqa: E402
 from video_drop.phone import capture as phone_capture  # noqa: E402
 from video_drop.phone_ui import (PhoneLayout, filled_radio, first_frame_point, share_app_position, share_rail_labels, share_rail_y,
                                  share_sheet_offset,
@@ -49,7 +49,9 @@ pixel_source = None  # go-ios screenshot once the driver is connected; tests lea
 
 
 class PhoneUploadError(RuntimeError):
-    pass
+    def __init__(self, message: str = "", missing: dict | None = None):
+        super().__init__(message)
+        self.missing = missing  # {flow, stage, label, screen}: the control a step could not find
 
 
 def connect_sidetap() -> None:
@@ -151,6 +153,7 @@ TIMINGS = Path(__file__).resolve().parent.parent / ".state" / "run-timings.jsonl
 
 def stage(name: str) -> None:
     """Report a step and keep its start time, so one run shows where every second goes."""
+    taught_taps.STAGE = name
     print(json.dumps({"stage": name}), file=sys.stderr, flush=True)
     try:
         with TIMINGS.open("a", encoding="utf-8") as out:
@@ -173,14 +176,41 @@ def wait(label: str, *, timeout: float = 20, exact: bool = True) -> dict:
     while time.monotonic() < deadline:
         found = matches(label, exact=exact)
         if found:
+            taught_taps.LAST_MISSING = None
             return found[0]
         time.sleep(0.5)
     visible = [row["text"] for row in screen() if row.get("text")]
-    raise PhoneUploadError(f"Expected {label!r}; visible: {visible[:24]}")
+    try:
+        size = {"width": layout().width, "height": layout().height}
+    except Exception:
+        size = None
+    missing = taught_taps.missing_control(failure_capture.CURRENT.get("flow") or "", taught_taps.STAGE, label, size)
+    taught_taps.LAST_MISSING = missing
+    raise PhoneUploadError(f"Expected {label!r}; visible: {visible[:24]}", missing)
+
+
+def tap_taught_spot(missing: dict | None) -> bool:
+    """Press the spot the owner showed for this missing control. Never for a final submit control."""
+    state = failure_capture.CURRENT.get("state")
+    if not missing or state is None or taught_taps.is_final(missing["label"]):
+        return False
+    spot = taught_taps.lookup(state, missing["flow"], missing["stage"], missing["label"])
+    if spot is None:
+        return False
+    x, y = spot["x"] * layout().width, spot["y"] * layout().height
+    print(json.dumps({"taughtTap": missing["label"], "stage": missing["stage"], "x": round(x, 1), "y": round(y, 1)}),
+          file=sys.stderr, flush=True)
+    phone.tap(x, y)
+    return True
 
 
 def tap(label: str, *, timeout: float = 20, exact: bool = True) -> None:
-    row = wait(label, timeout=timeout, exact=exact)
+    try:
+        row = wait(label, timeout=timeout, exact=exact)
+    except PhoneUploadError as exc:
+        if not tap_taught_spot(exc.missing):  # the caller's next check proves the screen changed
+            raise
+        return
     phone.tap(row["x"], row["y"])
 
 
