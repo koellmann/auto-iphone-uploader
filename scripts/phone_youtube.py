@@ -85,11 +85,26 @@ def screen_pixels() -> bytes:
     return phone.screenshot()
 
 
+# Live runs read screens as text from a screenshot, not from the accessibility tree: on
+# iOS 27.2 a whole-screen snapshot drops the phone off USB (6 of 6 on 2026-11-15; a run's 9
+# snapshots rose from 1.2 s to 3.3 s each, then the link died), while screenshots never did.
+# Controls that need exact state are looked up one at a time by id. VIDEO_DROP_TREE_READS=1
+# puts the tree back for a phone where it is safe.
+PIXEL_FIRST = os.environ.get("VIDEO_DROP_TREE_READS", "") != "1"
+
+
+def pixels_only() -> bool:
+    """True in a live run (a pixel source is bound) unless tree reads were asked for."""
+    return PIXEL_FIRST and pixel_source is not None
+
+
 def screen() -> list[dict]:
-    """The screen's rows: the accessibility tree, or OCR of a screenshot while a video plays.
+    """The screen's rows: OCR of a screenshot in live runs; the accessibility tree otherwise.
 
     The driver refuses every accessibility request while a video app it knows is in front is
     visibly playing (VideoSurfaceError); such a screen is read from pixels only, never asked."""
+    if pixels_only():
+        return pixel_rows()
     try:
         return phone.compact(phone.ocr())
     except VideoSurfaceError:
@@ -402,6 +417,9 @@ def share_read() -> tuple[list[dict], tuple[float, float]]:
 
 def choose_share_app(name: str, *, expected_bundle: str | None = None) -> None:
     bundle = expected_bundle or SHARE_BUNDLES.get(name)
+    if pixels_only():
+        choose_share_app_by_pixels(name, bundle, expected_bundle)
+        return
     # An app iOS does not list is searched for in one direction until the rail stops moving,
     # then the other: the rail can already be scrolled to its end with TikTok clipped off the
     # left edge, and always scrolling toward the right end never finds it.
@@ -441,6 +459,56 @@ def choose_share_app(name: str, *, expected_bundle: str | None = None) -> None:
             phone.swipe(layout().width * 0.27, rail_y + dy, layout().width * 0.52, rail_y + dy, 0.5)
         else:
             phone.swipe(layout().width * 0.88, rail_y + dy, layout().width * 0.18, rail_y + dy, 0.45)
+        time.sleep(1.2)
+    raise PhoneUploadError(f"{name} was not safely visible in the iOS share sheet")
+
+
+ICON_ABOVE_LABEL = 46.0  # points from an app's name in the share rail up to its icon's centre
+
+
+def share_rail_rows(rows: list[dict]) -> list[dict]:
+    """The app rail's name labels in a share sheet read by OCR: the topmost line of three or more
+    short texts at one height in the lower two thirds of the screen."""
+    height = layout().height
+    short = sorted((row for row in rows if 0.33 * height <= row["y"] <= 0.8 * height and len(row["text"]) <= 14),
+                   key=lambda row: row["y"])
+    for anchor in short:
+        line = [row for row in short if abs(row["y"] - anchor["y"]) <= 7]
+        if len(line) >= 3:
+            return line
+    return []
+
+
+def choose_share_app_by_pixels(name: str, bundle: str | None, expected_bundle: str | None) -> None:
+    """Pick ``name`` in the iOS share sheet from a screenshot: its label under the app rail,
+    read twice at the same place, then a tap on the icon above it."""
+    sweep, last = "left", None
+    for _ in range(14):
+        rail = share_rail_rows(pixel_rows())
+        if not rail:
+            raise PhoneUploadError("iOS share sheet disappeared before app selection")
+        found = [row for row in rail if row["text"].casefold() == name.casefold()
+                 and 0.1 * layout().width <= row["x"] <= 0.9 * layout().width]
+        if len(found) == 1:
+            time.sleep(0.9)  # the rail keeps gliding after a swipe: read it again before touching
+            again = [row for row in share_rail_rows(pixel_rows()) if row["text"].casefold() == name.casefold()]
+            if len(again) == 1 and abs(again[0]["x"] - found[0]["x"]) <= 5:
+                if bundle:
+                    phone.note_front_app(bundle)
+                phone.tap(again[0]["x"], again[0]["y"] - ICON_ABOVE_LABEL)
+                if expected_bundle:
+                    share_landed(name, expected_bundle)
+                return
+            continue
+        labels = tuple(sorted(row["text"] for row in rail))
+        if labels == last:
+            sweep = "right" if sweep == "left" else "left"
+        last = labels
+        y = rail[0]["y"] - ICON_ABOVE_LABEL
+        if sweep == "right":
+            phone.swipe(layout().width * 0.27, y, layout().width * 0.52, y, 0.5)
+        else:
+            phone.swipe(layout().width * 0.88, y, layout().width * 0.18, y, 0.45)
         time.sleep(1.2)
     raise PhoneUploadError(f"{name} was not safely visible in the iOS share sheet")
 
