@@ -1663,6 +1663,7 @@ def test_unlock_does_nothing_and_reads_no_tree_on_a_lit_unlocked_phone(fast, mon
     unlock() read it on every run. Unlocked + lit + no pad in the pixels means: touch nothing."""
     stub = fast(StubPhone(SAMPLE_TREE))
     stub.is_locked = lambda: False
+    stub.elements_by_id = lambda identifier: [{"name": identifier}] if identifier == "Dock" else []
     monkeypatch.setattr("video_drop.ocr.screen_rows", lambda png, width: _rows("Camera", "Photos", "Settings", "9:41"))
     helpers.unlock()
     assert (stub.source_calls, stub.swipes, stub.pressed, stub.typed) == (0, 0, [], [])
@@ -1693,3 +1694,13 @@ def test_a_locked_flag_or_a_failed_read_keeps_the_full_unlock_path(monkeypatch):
     monkeypatch.setattr("video_drop.ocr.screen_rows", broken)
     assert helpers._unlocked_by_pixels(stub, b"png") is False
     assert helpers._unlocked_by_pixels(StubPhone(SAMPLE_TREE), b"png") is False  # no lock flag at all
+
+
+def test_a_lit_lock_screen_the_flag_calls_unlocked_is_not_trusted(monkeypatch):
+    """2026-11-16: /wda/locked said unlocked on a lock screen showing the clock and one
+    notification, with no pad and no prompt text. No Home Screen item answers there."""
+    stub = StubPhone(SAMPLE_TREE)
+    stub.is_locked = lambda: False
+    stub.elements_by_id = lambda identifier: []
+    monkeypatch.setattr("video_drop.ocr.screen_rows", lambda png, width: _rows("6:43", "AM", "Notification", "3m ago"))
+    assert helpers._unlocked_by_pixels(stub, b"png") is False

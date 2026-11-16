@@ -926,6 +926,8 @@ def _enter_passcode(c, passcode: str, pad_tree: dict) -> None:
 
 
 _PAD_WORDS = ("passcode", "swipe up to open", "swipe up to unlock", "emergency")
+# The Dock and the Search pill sit on every Home Screen page; the icons cover a customised one.
+_HOME_SCREEN_IDS = ("Dock", "spotlight-pill", "Settings", "Safari", "Phone", "Messages")
 
 
 def _unlocked_by_pixels(c, png: bytes) -> bool:
@@ -952,7 +954,16 @@ def _unlocked_by_pixels(c, png: bytes) -> bool:
         return False
     digits = {text for text in texts if len(text) == 1 and text.isdigit()}
     lowered = " ".join(texts).casefold()
-    return len(digits) < 6 and not any(word in lowered for word in _PAD_WORDS)
+    if len(digits) >= 6 or any(word in lowered for word in _PAD_WORDS):
+        return False
+    # Positive proof is required too: on 2026-11-16 /wda/locked said "unlocked" on a lit lock
+    # screen that showed only the clock and a notification, and the next app launch failed
+    # "Locked". Lookups by id for Home Screen items return nothing on the lock screen (measured)
+    # and are safe on the Home Screen (27 of 27), so one hit proves the Home Screen is showing.
+    try:
+        return any(c.elements_by_id(identifier) for identifier in _HOME_SCREEN_IDS)
+    except Exception:
+        return False
 
 
 def unlock(c: WDAClient | None = None) -> None:
