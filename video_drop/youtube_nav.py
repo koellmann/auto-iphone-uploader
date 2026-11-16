@@ -11,6 +11,10 @@ from .phone_ui import PhoneLayout
 YOUTUBE = "com.google.ios.youtube"
 
 
+# Set by a live run on a phone where a whole-screen tree read drops the USB link (iOS 27.2).
+PIXELS_ONLY = False
+
+
 def visible_rows(phone) -> list[dict]:
     """On-screen rows from the tree, or from OCR of a go-ios screenshot while YouTube plays.
 
@@ -18,6 +22,8 @@ def visible_rows(phone) -> list[dict]:
     accessibility read there (VideoSurfaceError), so that screen is read from pixels only."""
     layout = PhoneLayout.from_info(phone.screen_info())
     try:
+        if PIXELS_ONLY:
+            raise VideoSurfaceError("pixels only")
         rows = phone.compact(phone.ocr())
     except VideoSurfaceError:
         from .phone import capture

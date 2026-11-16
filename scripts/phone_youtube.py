@@ -31,6 +31,7 @@ from video_drop.screens.matcher import MatchError, find
 from video_drop.screens.model import Locator
 from video_drop.screens.snapshot import Element, Snapshot, elements_from_tree
 from video_drop import ocr
+from video_drop import youtube_nav
 from video_drop.youtube_nav import TRIM_X_POINT, YOU_TAB_ID, YOU_TAB_POINT, home_feed, open_tabs
 from video_drop.phone_focus import FocusError, optional_focus, run_guards, upright
 from video_drop.core import Store
@@ -57,6 +58,7 @@ def connect_sidetap() -> None:
     global phone, pixel_source
     phone = phone_helpers
     pixel_source = phone_capture.pixels_png  # go-ios, or WDA's AX-free /screenshot if go-ios's service wedges
+    youtube_nav.PIXELS_ONLY = PIXEL_FIRST
 
 
 _layout: PhoneLayout | None = None
@@ -156,6 +158,10 @@ def live_element(label: str, kind: str) -> Element:
     if found is None or not layout().contains({"x": found.x, "y": found.y}):
         raise PhoneUploadError(f"{label!r} is outside the screen")
     return found
+
+
+# The details preview (measured 2026-11-16 on the 440 x 956 reference phone): the clip thumbnail.
+THUMBNAIL_POINT = (55.0, 191.0)
 
 
 class Frame:
@@ -869,8 +875,13 @@ def prepare_youtube(data: dict) -> None:
         actual_account = youtube_identity(labels)
     if actual_account != data["expectedAccount"].casefold():
         raise PhoneUploadError(f"Wrong YouTube channel: {actual_account}")
-    assert_visible("Edit thumbnail", exact=False)
-    tap("Edit thumbnail", exact=False)
+    if pixels_only():
+        # The thumbnail's pencil is an icon with no text; the preview itself opens the editor.
+        assert_visible("Caption your Short", exact=False)
+        phone.tap(*layout().reference_point(*THUMBNAIL_POINT))
+    else:
+        assert_visible("Edit thumbnail", exact=False)
+        tap("Edit thumbnail", exact=False)
     # The leftmost frame is the first frame of the clip.
     if pixels_only():
         deadline = time.monotonic() + 15
