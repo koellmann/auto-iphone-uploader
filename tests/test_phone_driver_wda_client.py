@@ -869,3 +869,29 @@ def test_an_app_whose_upload_may_still_run_is_never_quit(monkeypatch, tmp_path):
     assert killed == []
     phone_link.clear_upload("com.google.ios.youtube", tmp_path)
     assert not phone_link.upload_pending("com.google.ios.youtube", tmp_path)
+
+
+def test_elements_by_id_skips_an_element_that_went_stale_but_raises_other_errors():
+    c = WDAClient(base_url="http://127.0.0.1:1", timeout=1)
+    answers = {"/elements": [{"ELEMENT": "a"}, {"ELEMENT": "b"}],
+               "/element/a/rect": {"x": 1, "y": 2, "width": 3, "height": 4},
+               "/element/a/name": "XCUIElementTypeButton", "/element/a/attribute/label": "L",
+               "/element/a/attribute/value": None}
+
+    def fake(method, path, payload=None):
+        if path.startswith("/element/b/"):
+            raise WDAError(f"GET {path}: stale element reference: The element is either not present")
+        return answers[path]
+
+    c._session_request = fake
+    found = c.elements_by_id("Share")
+    assert [(f["name"], f["label"], f["rect"]["x"]) for f in found] == [("Share", "L", 1)]
+
+    def broken(method, path, payload=None):
+        if path.startswith("/element/"):
+            raise WDAError(f"GET {path}: unknown error")
+        return answers[path]
+
+    c._session_request = broken
+    with pytest.raises(WDAError):
+        c.elements_by_id("Share")

@@ -633,12 +633,18 @@ class WDAClient:
         out = []
         for item in found:
             eid = item.get("ELEMENT") or item.get("element-6066-11e4-a52e-4f735466cecf")
-            rect = self._session_request("GET", f"/element/{eid}/rect")
-            out.append({"type": str(self._session_request("GET", f"/element/{eid}/name") or ""),
-                        "label": str(self._session_request("GET", f"/element/{eid}/attribute/label") or ""),
-                        "name": identifier,
-                        "value": str(self._session_request("GET", f"/element/{eid}/attribute/value") or ""),
-                        "rect": rect})
+            try:
+                rect = self._session_request("GET", f"/element/{eid}/rect")
+                out.append({"type": str(self._session_request("GET", f"/element/{eid}/name") or ""),
+                            "label": str(self._session_request("GET", f"/element/{eid}/attribute/label") or ""),
+                            "name": identifier,
+                            "value": str(self._session_request("GET", f"/element/{eid}/attribute/value") or ""),
+                            "rect": rect})
+            except WDAError as exc:
+                # A menu or sheet redrew between the find and the reads: the element is gone, not
+                # an error (2026-11-16, Files share sheet). The caller looks again.
+                if "stale element" not in str(exc):
+                    raise
         return out
 
     def element_value(self, element_id: str) -> str:  # noqa: vulture  (called by helpers.py)
