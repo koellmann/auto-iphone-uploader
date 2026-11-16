@@ -125,10 +125,22 @@ def still_tree(timeout: float = 15.0, *, driver=None) -> dict:
             time.sleep(1.0)
 
 
+ARROW_LEAD = re.compile(r"^[<‹]\s+")
+ARROW_TAIL = re.compile(r"\s+[v>›]$")
+
+
+def normalised_row(row: dict) -> dict:
+    """OCR reads a back chevron or a drop-down arrow as text ("< Add details", "Accounts v");
+    strip them so an exact label matches, and keep what OCR read under "ocrText"."""
+    text = row.get("text", "")
+    clean = ARROW_TAIL.sub("", ARROW_LEAD.sub("", text, count=1), count=1)
+    return {**row, "text": clean, "ocrText": text} if clean != text else row
+
+
 def pixel_rows() -> list[dict]:
     """Windows OCR of a WDA-free screenshot, as "OcrText" rows in points."""
     try:
-        return ocr.screen_rows(screen_pixels(), layout().width)
+        return [normalised_row(row) for row in ocr.screen_rows(screen_pixels(), layout().width)]
     except ocr.OcrError as exc:
         raise PhoneUploadError(f"A playing video screen can only be read by OCR, and OCR failed: {exc}; "
                                "nothing was uploaded") from exc
@@ -144,6 +156,54 @@ def live_element(label: str, kind: str) -> Element:
     if found is None or not layout().contains({"x": found.x, "y": found.y}):
         raise PhoneUploadError(f"{label!r} is outside the screen")
     return found
+
+
+class Frame:
+    """An element's frame in points, with the names first_frame_point reads."""
+
+    def __init__(self, rect: dict):
+        self.left, self.top = float(rect["x"]), float(rect["y"])
+        self.width, self.height = float(rect["width"]), float(rect["height"])
+
+    @property
+    def x(self) -> float:
+        return self.left + self.width / 2
+
+    @property
+    def y(self) -> float:
+        return self.top + self.height / 2
+
+
+def frame_by_id(identifier: str) -> Frame | None:
+    """One control's frame by exact accessibility id (a bounded lookup, never a whole-screen read)."""
+    for found in phone.elements_by_ids((identifier,)):
+        rect = found.get("rect") or {}
+        if all(key in rect for key in ("x", "y", "width", "height")):
+            frame = Frame(rect)
+            if layout().contains({"x": frame.x, "y": frame.y}):
+                return frame
+    return None
+
+
+def tap_id(identifier: str) -> None:
+    frame = frame_by_id(identifier)
+    if frame is None:
+        raise PhoneUploadError(f"Expected control {identifier!r} on screen")
+    phone.tap(frame.x, frame.y)
+
+
+def details_handle(rows: list[dict]) -> str:
+    """The one channel handle shown on YouTube's details screen, read from pixels."""
+    handles = {m.group(0).casefold() for row in rows for m in [HANDLE.search(row.get("text", ""))] if m}
+    if len(handles) != 1:
+        raise PhoneUploadError(f"YouTube's details screen shows no single channel handle: {sorted(handles)}")
+    return handles.pop()
+
+
+def title_shown(title: str, rows: list[dict]) -> bool:
+    """OCR may split or misread a long title: its first 12 characters, any case, must show."""
+    head = title.strip()[:12].casefold()
+    return any(head in row.get("text", "").casefold() for row in rows)
 
 
 TIMINGS = Path(__file__).resolve().parent.parent / ".state" / "run-timings.jsonl"
@@ -610,6 +670,8 @@ def open_row(label: str, *, opened, exact: bool = True, settle: float = 2.0) -> 
 
 
 def description_editor_open() -> bool:
+    if pixels_only():
+        return phone.first_value("**/XCUIElementTypeTextView") is not None
     items = elements_from_tree(phone.ui_tree())
     return any(e.type == "Keyboard" for e in items) and any(e.type == "TextView" for e in items)
 
@@ -617,7 +679,10 @@ def description_editor_open() -> bool:
 def type_description(description: str) -> None:
     """Type line by line with the keyboard's Return key, then read the whole field back."""
     for index, line in enumerate(description.split("\n")):
-        if index:
+        if index and pixels_only():
+            tap_id("Return")
+            time.sleep(0.6)
+        elif index:
             keys = [e for e in elements_from_tree(phone.ui_tree()) if e.type == "Button" and e.name == "Return"]
             if len(keys) != 1:
                 raise PhoneUploadError("YouTube description keyboard has no single Return key")
@@ -628,7 +693,7 @@ def type_description(description: str) -> None:
     # After typing, the full tree can leave the text view out while the field shows the exact
     # approved text; the field's own value is then read by an exact lookup. A field that shows
     # other text still stops at once.
-    values = [e.value for e in elements_from_tree(phone.ui_tree()) if e.type == "TextView"]
+    values = [] if pixels_only() else [e.value for e in elements_from_tree(phone.ui_tree()) if e.type == "TextView"]
     if not values:
         exact = phone.first_value("**/XCUIElementTypeTextView")
         values = [] if exact is None else [exact]
@@ -640,8 +705,11 @@ def leave_text_editor(expected: str) -> None:
     # First tap may only dismiss the iOS keyboard; second leaves the editor.
     for _ in range(2):
         try:
-            back = live_element("Back", "Button")
-            phone.tap(back.x, back.y)
+            if pixels_only():
+                tap_id("Back")
+            else:
+                back = live_element("Back", "Button")
+                phone.tap(back.x, back.y)
         except PhoneUploadError:
             # After typing, the tree can leave out the editor's Back (2026-10-07) as it does the
             # field; the chevron sits at its measured place, and the next screen proves the tap.
@@ -794,15 +862,28 @@ def prepare_youtube(data: dict) -> None:
     stage("youtube_details")
     # YouTube exposes the identity as a combined display-name/handle label.
     # Compare the handle token exactly, not a substring of another handle.
-    labels = [row["text"] for row in screen() if row.get("text")]
-    actual_account = youtube_identity(labels)
+    if pixels_only():
+        actual_account = details_handle(screen())
+    else:
+        labels = [row["text"] for row in screen() if row.get("text")]
+        actual_account = youtube_identity(labels)
     if actual_account != data["expectedAccount"].casefold():
         raise PhoneUploadError(f"Wrong YouTube channel: {actual_account}")
     assert_visible("Edit thumbnail", exact=False)
     tap("Edit thumbnail", exact=False)
-    assert_visible("Thumbnail frame selector")
     # The leftmost frame is the first frame of the clip.
-    phone.tap(*first_frame_point(live_element("Thumbnail frame selector", "Slider")))
+    if pixels_only():
+        deadline = time.monotonic() + 15
+        frame = frame_by_id("Thumbnail frame selector")
+        while frame is None and time.monotonic() < deadline:
+            time.sleep(0.5)
+            frame = frame_by_id("Thumbnail frame selector")
+        if frame is None:
+            raise PhoneUploadError("YouTube's thumbnail frame selector did not appear; nothing was uploaded")
+        phone.tap(*first_frame_point(frame))
+    else:
+        assert_visible("Thumbnail frame selector")
+        phone.tap(*first_frame_point(live_element("Thumbnail frame selector", "Slider")))
     for _ in range(3):
         if matches("Add details"):
             break
@@ -810,9 +891,17 @@ def prepare_youtube(data: dict) -> None:
         time.sleep(0.4)
     assert_visible("Add details")
 
-    tap("id.elements.components.metadata_editor.title")
+    if pixels_only():
+        tap_id("id.elements.components.metadata_editor.title")
+    else:
+        tap("id.elements.components.metadata_editor.title")
     phone.type_text(data["title"])
-    assert_visible(data["title"])
+    if pixels_only():
+        time.sleep(1.0)
+        if not title_shown(data["title"], screen()):
+            raise PhoneUploadError(f"YouTube's title field does not show the approved title: {data['title'][:40]!r}")
+    else:
+        assert_visible(data["title"])
     tap("Visibility", exact=False)
     assert_visible("Set visibility")
     choose_unlabeled_radio(data["visibility"].capitalize(), exact=False)
