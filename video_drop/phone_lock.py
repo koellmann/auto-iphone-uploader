@@ -90,9 +90,10 @@ def locked(owner: str):
     def wrap(run):
         def runner(*args, **kwargs):
             db = kwargs["db"] if "db" in kwargs else args[1]
-            from . import failure_capture as fc
+            from . import failure_capture as fc, taught_taps
             with hold(Path(db).parent, owner):
                 fc.CURRENT.update(state=Path(db).parent, flow=owner, done=False)
+                taught_taps.STAGE, taught_taps.LAST_MISSING = "", None
                 try:
                     result = run(*args, **kwargs)
                     if isinstance(result, dict) and result.get("kind") == "error":

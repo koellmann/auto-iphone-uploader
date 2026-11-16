@@ -19,6 +19,10 @@ def capture(state: Path, flow: str, exc: BaseException) -> Path | None:
         folder.mkdir(parents=True, exist_ok=True)
         (folder / "error.txt").write_text(
             "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)), encoding="utf-8")
+        from . import taught_taps
+        missing = getattr(exc, "missing", None) or taught_taps.LAST_MISSING
+        if isinstance(missing, dict):
+            (folder / "missing.json").write_text(json.dumps(missing, ensure_ascii=False, indent=1), encoding="utf-8")
         from .phone import capture as phone_capture
         png = phone_capture.pixels_png()
         (folder / "screen.png").write_bytes(png)
