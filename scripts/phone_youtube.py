@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 from datetime import datetime, timezone
@@ -187,11 +188,43 @@ def assert_visible(label: str, *, exact: bool = True) -> None:
     wait(label, timeout=8, exact=exact)
 
 
+HANDLE = re.compile(r"@[A-Za-z0-9._-]+")
+
+
+def accounts_row(timeout: float = 8) -> dict:
+    """The You page's "Accounts" control. Read from pixels it carries its arrow ("Accounts v")."""
+    deadline = time.monotonic() + timeout
+    while True:
+        rows = [row for row in screen() if row.get("text", "").split(" ")[0] == "Accounts"]
+        if len(rows) == 1:
+            return rows[0]
+        if time.monotonic() >= deadline:
+            shown = [row["text"] for row in screen() if row.get("text")][:14]
+            raise PhoneUploadError(f"Expected YouTube's Accounts control on the You page; the screen shows {shown}")
+        time.sleep(0.5)
+
+
+def header_handle(rows: list[dict]) -> str | None:
+    """The one channel handle in the You page's header, from rows read as text (pixels)."""
+    top = [row for row in rows if row.get("y", layout().height) < 0.35 * layout().height]
+    handles = {match.group(0).casefold() for row in top for match in [HANDLE.search(row.get("text", ""))] if match}
+    return handles.pop() if len(handles) == 1 else None
+
+
 def youtube_header_account(timeout: float = 10) -> str:
     """The You tab renders its channel handle after the header frame; wait for it."""
     deadline = time.monotonic() + timeout
     while True:
-        labels = [row["text"] for row in screen() if row.get("text")]
+        rows = screen()
+        labels = [row["text"] for row in rows if row.get("text")]
+        if pixels_only():
+            handle = header_handle(rows)
+            if handle:
+                return handle
+            if time.monotonic() >= deadline:
+                raise PhoneUploadError(f"YouTube's You page shows no single channel handle: {labels[:10]}")
+            time.sleep(0.5)
+            continue
         try:
             return youtube_page_account(labels)
         except ValueError:
@@ -240,11 +273,13 @@ def ensure_youtube_channel(expected: str) -> None:
     stage("youtube_account")
     open_tabs(phone)
     tap_you_tab()
-    assert_visible("Accounts")
+    accounts = accounts_row()
     if youtube_header_account() == expected.casefold():
         return
-    tap("Accounts")
-    options = [row for row in matches(expected) if row["text"].casefold() == expected.casefold()]
+    phone.tap(accounts["x"], accounts["y"])
+    time.sleep(1.0)
+    # The sheet lists each channel's handle; OCR can add words after it ("@name · 443 subscribers").
+    options = [row for row in screen() if row.get("text", "").split(" ")[0].casefold() == expected.casefold()]
     if len(options) != 1:
         raise PhoneUploadError(f"YouTube account {expected} is missing or ambiguous")
     phone.tap(options[0]["x"], options[0]["y"])
@@ -258,7 +293,7 @@ def ensure_youtube_channel(expected: str) -> None:
             raise PhoneUploadError("YouTube did not return to its Home feed after the account switch")
         time.sleep(0.5)
     tap_you_tab()
-    assert_visible("Accounts")
+    accounts_row()
     if youtube_header_account() != expected.casefold():
         raise PhoneUploadError(f"YouTube did not switch to {expected}")
 
