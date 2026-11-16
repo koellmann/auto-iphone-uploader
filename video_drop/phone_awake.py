@@ -15,10 +15,11 @@ authorize a tap; anything else stops the run before media enters an app.
 from __future__ import annotations
 
 import time
+import zlib
 from contextlib import contextmanager
 
 from .phone_ui import PhoneLayout
-from .screens.snapshot import Element, elements_from_tree
+from .screens.snapshot import Element
 
 SETTINGS = "com.apple.Preferences"
 BATTERY = "com.apple.settings.battery"
@@ -28,24 +29,28 @@ DISPLAY = "com.apple.settings.displayAndBrightness"
 AUTO_LOCK = "AUTOLOCK"
 NEVER = "-1"
 CHECKMARK = "checkmark"
+CHOICE_IDS = (CHECKMARK, "30", "60", "120", "180", "240", "300", NEVER)
 
 
 class AwakeError(RuntimeError):
     pass
 
 
-def _elements(phone, names: tuple[str, ...] | None = None) -> tuple[Element, ...]:
-    """Named rows by accessibility id when the driver can (about 1 s); else the whole page."""
-    lookup = getattr(phone, "elements_by_ids", None)
-    if names is None or lookup is None:
-        return elements_from_tree(phone.ui_tree())
+def _elements(phone, names: tuple[str, ...]) -> tuple[Element, ...]:
+    """Named rows by accessibility id, about 1 s each. Never the whole page: on iOS 27.2 a
+    whole-screen snapshot can drop the phone off USB."""
     out = []
-    for item in lookup(names):
+    for item in phone.elements_by_ids(names):
         rect = item["rect"]
         out.append(Element(item["type"].removeprefix("XCUIElementType"), item["label"], item["name"],
                            item["value"], float(rect["x"]), float(rect["y"]),
                            float(rect["width"]), float(rect["height"])))
     return tuple(out)
+
+
+def _page_signature(phone) -> int:
+    """A cheap fingerprint of the screen from a screenshot, to tell whether a swipe moved the page."""
+    return zlib.crc32(phone.screenshot())
 
 
 def _layout(phone) -> PhoneLayout:
@@ -97,16 +102,17 @@ def find_row(phone, name: str, types: tuple[str, ...]) -> Element:
             phone.swipe(x, layout.height * (0.75 if down else 0.30), x, layout.height * (0.30 if down else 0.75), 0.4)
             time.sleep(0.6)
             continue
-        elements = _elements(phone)
-        shown = tuple((e.name, round(e.y)) for e in elements if e.type in ("Button", "Cell", "Switch"))
-        if len(shown) <= 1:  # only the back button: the page is still loading (Battery builds charts)
+        # Not listed by id: the row is below or above the page. Swipe, and a page that looks the
+        # same after the swipe (and again after a pause, for a page still loading) is at its end.
+        before = _page_signature(phone)
+        if last is not None and before == last:
             time.sleep(1.0)
-            continue
-        if shown == last:  # the page did not move: that end is reached
-            if turns:
-                break
-            down, turns = not down, 1
-        last = shown
+            before = _page_signature(phone)
+            if before == last:
+                if turns:
+                    break
+                down, turns = not down, 1
+        last = before
         if down:
             phone.swipe(x, layout.height * 0.75, x, layout.height * 0.30, 0.4)
         else:
@@ -168,13 +174,13 @@ def set_auto_lock(phone, choice: str) -> str | None:
         return None
     phone.tap(row.x, row.y)
     time.sleep(2.0)
-    before = checked_choice(_elements(phone))
+    before = checked_choice(_elements(phone, CHOICE_IDS))
     if before == choice:
         return None
     row = find_row(phone, choice, ("Cell",))
     phone.tap(row.x, row.y)
     time.sleep(1.2)
-    if checked_choice(_elements(phone)) != choice:
+    if checked_choice(_elements(phone, CHOICE_IDS)) != choice:
         raise AwakeError("Auto-Lock did not change; check the phone")
     return before
 

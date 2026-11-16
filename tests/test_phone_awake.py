@@ -32,6 +32,9 @@ class FakeSettings:
     def swipe(self, *a):
         pass
 
+    def screenshot(self):
+        return self.page.encode()
+
     def elements(self):
         back = [Element("Button", "Back", "BackButton", "", 20, 62, 44, 44)] if self.page != "root" else []
         if self.page == "root":
@@ -109,6 +112,36 @@ class StayAwake(unittest.TestCase):
                 with phone_awake.stay_awake(phone):
                     pass
         self.assertEqual(phone.taps, [])
+
+
+class ByIdOnly(unittest.TestCase):
+    def test_rows_come_from_id_lookups_never_the_tree(self):
+        phone = mock.MagicMock()
+        phone.elements_by_ids.return_value = [{"type": "XCUIElementTypeCell", "label": "Auto-Lock, Never",
+                                               "name": "AUTOLOCK", "value": "",
+                                               "rect": {"x": 10, "y": 500, "width": 400, "height": 50}}]
+        rows = phone_awake._elements(phone, ("AUTOLOCK",))
+        self.assertEqual((rows[0].type, rows[0].name, rows[0].y), ("Cell", "AUTOLOCK", 525.0))
+        phone.ui_tree.assert_not_called()
+
+    @mock.patch("video_drop.phone_awake.time.sleep", lambda s: None)
+    def test_an_off_screen_row_is_found_by_swiping_and_a_missing_one_stops_on_the_page_end(self):
+        class Scroller:
+            offset = 0
+            def screen_info(self): return {"width": 440, "height": 956}
+            def screenshot(self): return str(self.offset).encode()
+            def swipe(self, x1, y1, x2, y2, s):
+                self.offset = max(0, min(3, self.offset + (1 if y2 < y1 else -1)))
+            def elements_by_ids(self, names):
+                if self.offset < 3 or names != ("DEEP",):
+                    return []
+                return [{"type": "Cell", "label": "DEEP", "name": "DEEP", "value": "",
+                         "rect": {"x": 0, "y": 400, "width": 400, "height": 50}}]
+            def ui_tree(self): raise AssertionError("whole-screen read")
+        phone = Scroller()
+        self.assertEqual(phone_awake.find_row(phone, "DEEP", ("Cell",)).name, "DEEP")
+        with self.assertRaisesRegex(phone_awake.AwakeError, "has no"):
+            phone_awake.find_row(Scroller(), "NOPE", ("Cell",))
 
 
 def phone_awake_choices():
