@@ -85,6 +85,7 @@ class PhoneUiTests(unittest.TestCase):
         self.assertEqual(exit_target(["Set visibility", "Back", "Schedule"]), "Back")
         self.assertEqual(exit_target(["Add details", "Back", "Upload Short"]), "Back")
         self.assertEqual(exit_target(["Exit editor", "Next"]), "Exit editor")
+        self.assertIsNone(exit_target(["165K", "Save", "Sha e", "@POVintheCity", "Subscribe"]))
         self.assertEqual(exit_target(["Exit trim", "Next"]), "Exit trim")
         self.assertIsNone(exit_target(["Home", "You", "Create"]))
         with self.assertRaisesRegex(ValueError, "not on an observed"):

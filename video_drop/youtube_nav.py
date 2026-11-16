@@ -95,6 +95,8 @@ def exit_target(labels: list[str]) -> str | None:
         return EDITOR_BACK
     if "You" in labels or home_feed(labels):
         return None
+    if "Subscribe" in labels and "Save" in labels:
+        return None  # a Shorts player left open: its tab bar (icons) is still there; the You tab is looked up by id
     if "Accounts" in labels and "Close" in labels:
         return "Close"
     if "Discard changes?" in labels and "Discard" in labels:
