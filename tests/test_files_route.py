@@ -555,3 +555,93 @@ class PathSpellingTests(unittest.TestCase):
             self.assertTrue(inside(spelled, root.resolve()))
             self.assertTrue(inside(clip.resolve(), root))
             self.assertFalse(inside(Path(folder) / "elsewhere.mp4", root))
+
+
+class DirectByIdTests(unittest.TestCase):
+    """After the deep link landed, the file is shared by accessibility id; no tree read is ever made."""
+
+    ROW = "example-video, mp4"
+    LABEL = f"example-video, MPEG-4 movie, 7:37 PM - {SIZE}"
+
+    class Phone:
+        def __init__(self, *, row_label, share=True, captions=(("example-video", f"Video · {SIZE}"),)):
+            self.row_label, self.share, self.captions = row_label, share, captions
+            self.held, self.taps, self.sheet = [], [], False
+
+        def ui_tree(self):
+            raise AssertionError("whole-screen read")
+
+        def screenshot(self):
+            raise AssertionError("no pixels expected")
+
+        @staticmethod
+        def item(name, kind, label="", rect=(10, 100, 200, 40)):
+            return {"type": kind, "label": label, "name": name, "value": "",
+                    "rect": dict(zip(("x", "y", "width", "height"), rect))}
+
+        def elements_by_ids(self, names):
+            out = []
+            for name in names:
+                if name == "example-video, mp4":
+                    out.append(self.item(name, "XCUIElementTypeCell", self.row_label))
+                elif name == "Share" and self.held and self.share:
+                    out.append(self.item(name, "XCUIElementTypeButton", rect=(300, 500, 100, 50)))
+                elif name == "Preview" and self.held:
+                    out.append(self.item(name, "XCUIElementTypeButton"))
+                elif name.startswith("LP.CaptionBar") and self.sheet and self.captions:
+                    top, bottom = self.captions[0]
+                    out.append(self.item(name, "XCUIElementTypeStaticText",
+                                         top if "Top" in name else bottom))
+            return out
+
+        def long_press(self, x, y, seconds=1.0):
+            self.held.append((x, y, seconds))
+
+        def tap(self, x, y):
+            self.taps.append((x, y))
+            self.sheet = True
+
+    def app(self, phone):
+        ticks = iter(range(10_000))
+        return FilesApp(phone, sleep=lambda s: None, clock=lambda: float(next(ticks)))
+
+    def target(self):
+        return FilesPath("On My iPhone", ("On My iPhone",), ("Auto iPhone Uploader",), "example-video.mp4",
+                         "shareddocuments:///x")
+
+    def test_holds_the_row_taps_share_and_checks_the_caption(self):
+        phone = self.Phone(row_label=self.LABEL)
+        self.app(phone).share_by_id(self.target(), MB)
+        self.assertEqual(phone.held, [(110.0, 120.0, 1.0)])
+        self.assertEqual(phone.taps, [(350.0, 525.0)])
+
+    def test_a_row_with_another_size_is_refused_before_any_hold(self):
+        phone = self.Phone(row_label="example-video, MPEG-4 movie, 7:37 PM - 1.5 GB")
+        with self.assertRaisesRegex(FilesError, "size"):
+            self.app(phone).share_by_id(self.target(), MB)
+        self.assertEqual(phone.held, [])
+
+    def test_no_menu_stops_before_a_tap(self):
+        phone = self.Phone(row_label=self.LABEL, share=False)
+        with self.assertRaisesRegex(FilesError, "menu"):
+            self.app(phone).share_by_id(self.target(), MB)
+        self.assertEqual(phone.taps, [])
+
+    def test_a_caption_with_the_wrong_name_or_size_stops(self):
+        for captions, message in ((("other-video", f"Video · {SIZE}"),), "file name"), \
+                                 ((("example-video", "Video · 1.5 GB"),), "file size"):
+            phone = self.Phone(row_label=self.LABEL, captions=(captions[0],))
+            with self.subTest(message=message), self.assertRaisesRegex(FilesError, message):
+                self.app(phone).share_by_id(self.target(), MB)
+
+    def test_without_caption_ids_the_screenshot_must_prove_the_file(self):
+        phone = self.Phone(row_label=self.LABEL, captions=())
+        lines = [type("L", (), {"text": text}) for text in ("example-video", f"Video · {SIZE}")]
+        phone.screenshot = lambda: b"png"
+        with patch("video_drop.ocr.read_png", return_value=lines):
+            self.app(phone).share_by_id(self.target(), MB)
+        with patch("video_drop.ocr.read_png", return_value=lines[:1]), self.assertRaisesRegex(FilesError, "size"):
+            self.app(phone).share_by_id(self.target(), MB)
+        with patch("video_drop.ocr.read_png", side_effect=RuntimeError("no ocr")), \
+                self.assertRaisesRegex(FilesError, "does not show which file"):
+            self.app(phone).share_by_id(self.target(), MB)

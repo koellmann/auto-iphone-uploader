@@ -132,16 +132,22 @@ def verify_row(cell: Element, filename: str, size_bytes: int, where: str, provid
                          "to finish syncing it, then post again. Nothing was posted")
 
 
+def check_share_caption(name: str | None, details: str | None, filename: str, size_bytes: int) -> None:
+    """The share sheet's caption must name the file and show its size, or nothing is posted."""
+    if name is None or name not in (filename, PurePath(filename).stem):
+        raise FilesError("The iOS share sheet has the wrong file name. Nothing was posted")
+    if details is None or not size_shown(size_bytes, [details]):
+        raise FilesError("The iOS share sheet has the wrong file size. Nothing was posted")
+
+
 def verify_share_sheet(snapshot: Snapshot, screen: ScreenMap, labels: Labels, filename: str, size_bytes: int) -> None:
     try:
         name = find(snapshot, screen.elements["file_name"], labels).element
         details = find(snapshot, screen.elements["file_details"], labels).element
     except MatchError as exc:
         raise FilesError(f"The iOS share sheet does not show which file it shares: {exc}") from exc
-    if name is None or name.label not in (filename, PurePath(filename).stem):
-        raise FilesError("The iOS share sheet has the wrong file name. Nothing was posted")
-    if details is None or not size_shown(size_bytes, [details.label]):
-        raise FilesError("The iOS share sheet has the wrong file size. Nothing was posted")
+    check_share_caption(None if name is None else name.label, None if details is None else details.label,
+                        filename, size_bytes)
 
 
 @dataclass
@@ -361,12 +367,75 @@ class FilesApp:
                 return False
         return False
 
+    def _one(self, identifiers: tuple[str, ...], wanted: str) -> dict | None:
+        found = [item for item in self.phone.elements_by_ids(identifiers) if item.get("name") == wanted]
+        return found[0] if len(found) == 1 else None
+
+    def _wait_for(self, identifiers: tuple[str, ...], need: tuple[str, ...], timeout: float) -> dict:
+        """Look the named controls up by id until every one in ``need`` answers; the answers by name."""
+        deadline = self.clock() + timeout
+        while True:
+            found = {item.get("name"): item for item in self.phone.elements_by_ids(identifiers)}
+            if all(name in found for name in need) or self.clock() >= deadline:
+                return found
+            self.sleep(self.poll)
+
+    @staticmethod
+    def _centre(item: dict) -> tuple[float, float]:
+        rect = item["rect"]
+        return float(rect["x"]) + float(rect["width"]) / 2, float(rect["y"]) + float(rect["height"]) / 2
+
+    def share_by_id(self, target: FilesPath, size_bytes: int) -> None:
+        """After the deep link landed: the file's row, its menu's Share and the share sheet's caption,
+        each looked up by accessibility id. No whole-screen read: on iOS 27.2 one drops the USB link."""
+        where, provider, filename = target.shown, target.provider, target.filename
+        stem, ext = PurePath(filename).stem, PurePath(filename).suffix.lstrip(".")
+        self.stage("files_file")
+        rows = [item for item in self.phone.elements_by_ids((f"{stem}, {ext}",))
+                if item.get("name") == f"{stem}, {ext}" and item.get("type", "").endswith("Cell")]
+        if len(rows) != 1:
+            raise FilesError(f"Files has no single {filename} in {where}. Wait for {provider} to finish syncing "
+                             "it to the iPhone, then post again. Nothing was posted")
+        if not size_shown(size_bytes, [rows[0].get("label", "")]):
+            raise FilesError(f"{filename} in {where} does not show the size it has on this PC. Wait for {provider} "
+                             "to finish syncing it, then post again. Nothing was posted")
+        self.phone.long_press(*self._centre(rows[0]), 1.0)
+        menu = self._wait_for(("Share", "Preview"), ("Share",), MENU_WAIT)
+        share = menu.get("Share")
+        if share is None or "Button" not in share.get("type", ""):
+            raise FilesError(f"Holding {filename} did not open its menu in Files. Nothing was posted")
+        self.stage("files_share")
+        self.phone.tap(*self._centre(share))
+        top, bottom = "LP.CaptionBar.TopCaption", "LP.CaptionBar.BottomCaption"
+        captions = self._wait_for((top, bottom), (top, bottom), SHARE_CAPTION_WAIT)
+        if top in captions and bottom in captions:
+            def text(item):
+                return item.get("label") or item.get("value") or None
+            check_share_caption(text(captions[top]), text(captions[bottom]), filename, size_bytes)
+            return
+        self.check_share_by_pixels(filename, size_bytes)
+
+    def check_share_by_pixels(self, filename: str, size_bytes: int) -> None:
+        """The caption ids did not answer: the screenshot's text must show the name and the size."""
+        from . import ocr
+        try:
+            lines = [line.text for line in ocr.read_png(self.phone.screenshot())]
+        except Exception as exc:
+            raise FilesError(f"The iOS share sheet does not show which file it shares: {exc}. "
+                             "Nothing was posted") from exc
+        stem = PurePath(filename).stem.casefold()
+        if not any(stem in line.casefold() for line in lines):
+            raise FilesError("The iOS share sheet has the wrong file name. Nothing was posted")
+        if not size_shown(size_bytes, lines):
+            raise FilesError("The iOS share sheet has the wrong file size. Nothing was posted")
+
     def open_file(self, target: FilesPath, size_bytes: int) -> None:
         """Files > Browse > location > folders > exact file > Share; the iOS share sheet stays up."""
         provider, where = target.provider, target.shown
         self.launch()
         if target.deeplink and self.open_direct(target):
-            folders: tuple[str, ...] = ()
+            self.share_by_id(target, size_bytes)
+            return
         else:
             folders = target.folders
             self.stage("files_browse")
