@@ -334,12 +334,45 @@ def tap_you_tab() -> None:
         time.sleep(0.5)
 
 
+# YouTube's own link to its You page. Opening the app there skips the Home feed, whose previews
+# play at once: with video in front the phone dropped off USB about 10 s after a cold launch
+# (6 of 6 on 2026-11-16), while the You page opened by this link stayed up (45 s, 19 screenshots).
+YOU_PAGE_URL = "youtube://www.youtube.com/feed/library"
+
+
+def open_you_page() -> bool:
+    """Open YouTube straight on its You page by deep link; False when this driver cannot."""
+    open_url = getattr(phone, "open_url", None)
+    if not pixels_only() or open_url is None:
+        return False
+    from video_drop.phone_link import upload_pending
+    if not upload_pending(YOUTUBE_BUNDLE):
+        phone.close_app(YOUTUBE_BUNDLE)  # a fresh start: no restored player or unfinished upload
+        time.sleep(0.6)
+    try:
+        open_url(YOU_PAGE_URL)
+    except WDAError:
+        return False
+    phone.note_front_app(YOUTUBE_BUNDLE)
+    return True
+
+
+def show_you_page() -> dict:
+    """The You page in front, proven by its Accounts control; returns that control's row."""
+    if open_you_page():
+        try:
+            return accounts_row(timeout=15)
+        except PhoneUploadError:
+            pass  # the link landed elsewhere: walk there through the tabs instead
+    open_tabs(phone)
+    tap_you_tab()
+    return accounts_row()
+
+
 def ensure_youtube_channel(expected: str) -> None:
     """Select a known signed-in channel before sending the file to YouTube."""
     stage("youtube_account")
-    open_tabs(phone)
-    tap_you_tab()
-    accounts = accounts_row()
+    accounts = show_you_page()
     if youtube_header_account() == expected.casefold():
         return
     phone.tap(accounts["x"], accounts["y"])
@@ -349,17 +382,21 @@ def ensure_youtube_channel(expected: str) -> None:
     if len(options) != 1:
         raise PhoneUploadError(f"YouTube account {expected} is missing or ambiguous")
     phone.tap(options[0]["x"], options[0]["y"])
-    # The switch lands on the Home feed: its "You" tab, or its chips when the tabs are icons.
-    deadline = time.monotonic() + 30
-    while True:
-        labels = [row["text"] for row in screen() if row.get("text")]
-        if "You" in labels or home_feed(labels):
-            break
-        if time.monotonic() >= deadline:
-            raise PhoneUploadError("YouTube did not return to its Home feed after the account switch")
-        time.sleep(0.5)
-    tap_you_tab()
-    accounts_row()
+    if pixels_only():
+        time.sleep(3.0)  # the switch reloads YouTube onto its Home feed; go back to the You page
+        show_you_page()
+    else:
+        # The switch lands on the Home feed: its "You" tab, or its chips when the tabs are icons.
+        deadline = time.monotonic() + 30
+        while True:
+            labels = [row["text"] for row in screen() if row.get("text")]
+            if "You" in labels or home_feed(labels):
+                break
+            if time.monotonic() >= deadline:
+                raise PhoneUploadError("YouTube did not return to its Home feed after the account switch")
+            time.sleep(0.5)
+        tap_you_tab()
+        accounts_row()
     if youtube_header_account() != expected.casefold():
         raise PhoneUploadError(f"YouTube did not switch to {expected}")
 
