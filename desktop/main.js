@@ -3,14 +3,16 @@
 // when it is not running, then shows the editor that server serves on 127.0.0.1.
 "use strict";
 
-const { app, BrowserWindow, dialog, shell } = require("electron");
+const { app, BrowserWindow, dialog, ipcMain, shell } = require("electron");
 const { spawn } = require("node:child_process");
 const fs = require("node:fs");
 const http = require("node:http");
+const os = require("node:os");
 const path = require("node:path");
 
 const APP_NAME = "Auto iPhone Uploader";
 const ORIGIN = "http://127.0.0.1:4748";
+const FROM_IPHONE = path.join(os.homedir(), "Videos", "Auto iPhone Uploader", "From iPhone");
 
 app.setName(APP_NAME);
 app.setAppUserModelId(APP_NAME);
@@ -71,12 +73,26 @@ async function ensureServer() {
 
 let win = null;
 
+// The iPhone view drags a copied clip out to a video editor. Only the app's own page may ask, and
+// only for a file inside the From iPhone folder.
+ipcMain.on("iphone-drag", async (event, file) => {
+  try {
+    if (!event.senderFrame || !event.senderFrame.url.startsWith(ORIGIN + "/")) return;
+    const real = fs.realpathSync(file);
+    const relative = path.relative(fs.realpathSync(FROM_IPHONE), real);
+    if (relative.startsWith("..") || path.isAbsolute(relative) || !fs.statSync(real).isFile()) return;
+    event.sender.startDrag({ file: real, icon: await app.getFileIcon(real) });
+  } catch (error) {
+    console.error("iphone-drag:", error.message);
+  }
+});
+
 function createWindow() {
   win = new BrowserWindow({
     width: 1440, height: 920, minWidth: 420, minHeight: 500,
     title: APP_NAME, backgroundColor: "#111113", autoHideMenuBar: true, show: false,
     icon: path.join(__dirname, "icon.ico"),
-    webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true },
+    webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, preload: path.join(__dirname, "preload.js") },
   });
   win.setMenuBarVisibility(false);
   // Only the local editor loads in this window; every other link opens in the default browser.
