@@ -8,7 +8,9 @@ ROOT = Path(__file__).resolve().parent.parent
 URL = re.compile(r"(?:https?:)?//([A-Za-z0-9.\-{}\[\]]+)")
 LOOPBACK = {"127.0.0.1", "localhost", "{host}"}
 # Documented in SECURITY.md: a clicked link to this repository, never requested by the app.
-CLICKED_LINKS = {("web/index.html", "github.com")}
+CLICKED_LINKS = {("web/index.html", "github.com"),
+                 # A youtube:// app link the iPhone opens in the YouTube app; this computer never requests it.
+                 ("scripts/phone_youtube.py", "www.youtube.com")}
 
 
 def shipped_files():
