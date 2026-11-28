@@ -142,7 +142,7 @@ class Phone:
 
         Whether go-ios takes ``--dstPath`` as a file or a folder is UNVERIFIED, so it pulls into a
         fresh temp folder, aims at ``<temp>/<name>`` (right either way) and moves the one file
-        that appeared.
+        that appeared. Absolute paths are the media folder, relative ones the driver's container.
         """
         folder = Path(folder)
         folder.mkdir(parents=True, exist_ok=True)
@@ -150,7 +150,7 @@ class Phone:
         temp = Path(tempfile.mkdtemp(prefix=".pull-", dir=folder))
         try:
             self.fsync("pull", f"--srcPath={phone_path}", f"--dstPath={temp / name}",
-                       app=not phone_path.startswith(CAMERA_ROLL + "/"), timeout=timeout)
+                       app=not phone_path.startswith("/"), timeout=timeout)
             found = [item for item in temp.rglob("*") if item.is_file()]
             if len(found) != 1 or found[0].stat().st_size == 0:
                 raise UsbCopyError(f"{name} did not arrive from the iPhone")
