@@ -95,6 +95,24 @@ def _default_run(args: list[str], timeout: float) -> subprocess.CompletedProcess
                           timeout=timeout, creationflags=flags)
 
 
+def fsync(ios: str, *args: str, bundle: str | None = None, udid: str | None = None, run: Run = _default_run,
+          timeout: float = 60.0) -> str:
+    """One ``ios fsync`` call: the app's container with ``bundle``, the device's media folder without."""
+    command = [ios, "fsync", *([f"--app={bundle}"] if bundle else []), *args]
+    if udid:
+        command.append(f"--udid={udid}")
+    try:
+        done = run(command, timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise UsbCopyError(f"the USB copy did not answer within {round(timeout)} s") from exc
+    except OSError as exc:
+        raise UsbCopyError(f"go-ios could not run: {exc}") from exc
+    output = (done.stdout or "") + (done.stderr or "")
+    if done.returncode != 0 or _has_error(output):
+        raise UsbCopyError(f"go-ios fsync {args[0]} failed: {_last_message(output)}")
+    return output
+
+
 class UsbCopy:
     def __init__(self, ios: str, bundle: str, record: Path, *, udid: str | None = None, run: Run = _default_run,
                  container: str = ""):
@@ -102,19 +120,7 @@ class UsbCopy:
         self.container = container  # the app's data folder on the phone, for the Files deep link
 
     def _fsync(self, *args: str, timeout: float = 60.0) -> str:
-        command = [self.ios, "fsync", f"--app={self.bundle}", *args]
-        if self.udid:
-            command.append(f"--udid={self.udid}")
-        try:
-            done = self.run_command(command, timeout)
-        except subprocess.TimeoutExpired as exc:
-            raise UsbCopyError(f"the USB copy did not answer within {round(timeout)} s") from exc
-        except OSError as exc:
-            raise UsbCopyError(f"go-ios could not run: {exc}") from exc
-        output = (done.stdout or "") + (done.stderr or "")
-        if done.returncode != 0 or _has_error(output):
-            raise UsbCopyError(f"go-ios fsync {args[0]} failed: {_last_message(output)}")
-        return output
+        return fsync(self.ios, *args, bundle=self.bundle, udid=self.udid, run=self.run_command, timeout=timeout)
 
     def listing(self) -> set[str]:
         return parse_tree(self._fsync("tree", f"--path={FOLDER}"))
