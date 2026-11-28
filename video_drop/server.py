@@ -14,7 +14,7 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 from urllib.request import urlopen
 
 from . import core
@@ -25,7 +25,7 @@ from .accounts import load_targets
 from .watch import WatchFolder, complete_video, eligible
 from .runtime_identity import source_fingerprint
 from .phone_space import ensure_room, free_bytes
-from . import usb_copy
+from . import localsend, phone_files, phone_library, usb_copy
 from . import cloud_sync, edits_cleanup, link_supervisor, phone_link, phone_lock, receipt_sweep, release_run, setup_check, timezones
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -161,8 +161,7 @@ def signing_status(now: datetime | None = None) -> dict | None:
         cached = SIGNING_CACHE
     resigned = saved_profile_time() > (cached[1] if cached else 0.0)
     stale = cached is None or resigned or time.monotonic() - cached[0] >= SIGNING_TTL
-    busy = (PHONE_RUNNING or PHONE_ACTION_RUNNING or phone_lock.holder(STATE) is not None
-            or link_supervisor.read_busy(STATE) is not None)
+    busy = phone_busy() is not None
     signature = cached[2] if cached else None
     if stale and not busy:
         signature = remember_signature(setup_probes(STATE, WATCHER.status, phone_inspection).wda_signature())
@@ -447,6 +446,8 @@ def queue_phone_post(release_id: int, platform: str, *, slot: SlotPost | None = 
             raise PhoneBusy("A phone action is already running")
         if (other := phone_lock.holder(STATE)) is not None:  # a hand-run flow, soak or operator session
             raise PhoneBusy(f"The iPhone is in use by {other}; try again when it finishes")
+        if phone_files.ACCESS.locked():
+            raise PhoneBusy("The iPhone is being read for its clip list; try again when it finishes")
         if slot is not None:
             with PHONE_LOCK:
                 if PHONE_RUNNING:
@@ -558,6 +559,8 @@ def queue_release_run(release_id: int, mode: str) -> dict:
             raise PhoneBusy("A phone action is already running; wait for it to finish")
         if (other := phone_lock.holder(STATE)) is not None:
             raise PhoneBusy(f"The iPhone is in use by {other}; try again when it finishes")
+        if phone_files.ACCESS.locked():
+            raise PhoneBusy("The iPhone is being read for its clip list; try again when it finishes")
         with PHONE_LOCK:
             if PHONE_RUNNING:
                 raise PhoneBusy("The phone check is running; try again when it finishes")
@@ -761,7 +764,7 @@ def receipt_sweep_tick(now: datetime | None = None) -> list[tuple[int, str]]:
     # script's upload or export, hand-run or not: an upload that is still running cannot show a
     # receipt, and a read on top of it would spend the attempt for nothing.
     if (not checks or phone_lock.holder(STATE) is not None or link_supervisor.read_busy(STATE) is not None
-            or link_supervisor.read_status(STATE).get("state") != "ready"):
+            or phone_files.ACCESS.locked() or link_supervisor.read_status(STATE).get("state") != "ready"):
         return []
     with PHONE_ACTION_LOCK:
         if PHONE_ACTION_RUNNING:
@@ -851,7 +854,7 @@ def cleanup_tick() -> list[int]:
         return []
     due = cleanup_due()
     if (not due or phone_lock.holder(STATE) is not None or link_supervisor.read_busy(STATE) is not None
-            or link_supervisor.read_status(STATE).get("state") != "ready"):
+            or phone_files.ACCESS.locked() or link_supervisor.read_status(STATE).get("state") != "ready"):
         return []
     with PHONE_ACTION_LOCK:
         if PHONE_ACTION_RUNNING:
@@ -1032,6 +1035,84 @@ def auto_analysis_on() -> bool:
     """Settings' "Analyze new videos automatically" (off by default)."""
     with Store(STATE / "video-drop.sqlite") as store:
         return store.phone_checks()["autoAnalyze"]
+
+
+def phone_busy() -> str | None:
+    """What holds the iPhone right now, or None; a clip-list read or a copy waits for it."""
+    if PHONE_ACTION_RUNNING:
+        return "a phone action"
+    if PHONE_RUNNING:
+        return "a phone check"
+    if (other := phone_lock.holder(STATE)) is not None:
+        return other
+    return link_supervisor.read_busy(STATE)
+
+
+PHONE_FILES_CACHE: tuple[float, phone_files.Phone] | None = None
+PHONE_FILES_TTL = 60.0
+PHONE_FILES_LOCK = threading.Lock()
+
+
+def phone_for_files() -> phone_files.Phone:
+    """go-ios aimed at the plugged-in iPhone; the lookup (two go-ios calls) is reused for a minute."""
+    global PHONE_FILES_CACHE
+    from .phone import device
+
+    with PHONE_FILES_LOCK:
+        if PHONE_FILES_CACHE and time.monotonic() - PHONE_FILES_CACHE[0] < PHONE_FILES_TTL:
+            return PHONE_FILES_CACHE[1]
+        try:
+            ios, udid = device.ios_path(), device.current_udid()
+        except (device.DeviceError, subprocess.TimeoutExpired) as exc:
+            raise ValueError(str(exc)) from exc
+        if not ios:
+            raise ValueError("go-ios is not installed")
+        if not udid:
+            raise ValueError("Plug in your iPhone")
+        try:
+            bundle = device.detect_wda_bundle()
+        except (device.DeviceError, subprocess.TimeoutExpired):
+            bundle = None
+        PHONE_FILES_CACHE = (time.monotonic(), phone_files.Phone(ios, bundle, udid=udid))
+        return PHONE_FILES_CACHE[1]
+
+
+PHONE_COPIES = phone_files.Copies(STATE / "phone-copies.json")
+PHONE_PULL = phone_files.PullJob(phone_for_files, phone_files.DESTINATION, PHONE_COPIES, phone_busy)
+PHONE_LIBRARY = phone_library.Library(STATE, phone_for_files, PHONE_COPIES, phone_busy)
+LOCALSEND = localsend.Receiver(phone_files.DESTINATION)
+
+
+def received_file(value: object) -> Path:
+    """A file in the From iPhone folder, whether copied over USB or received with LocalSend."""
+    if not isinstance(value, str) or not value:
+        raise ValueError("Choose a file from the iPhone list")
+    path = Path(value).resolve(strict=True)
+    if not path.is_relative_to(phone_files.DESTINATION.resolve()) or not path.is_file():
+        raise ValueError("Choose a file copied from the iPhone")
+    return path
+
+
+def localsend_status() -> dict:
+    with Store(STATE / "video-drop.sqlite") as store:
+        enabled = store.localsend_enabled()
+    return {"enabled": enabled, **LOCALSEND.status()}
+
+
+def set_localsend(enabled: object) -> dict:
+    with Store(STATE / "video-drop.sqlite") as store:
+        store.set_localsend_enabled(enabled)
+    if enabled:
+        LOCALSEND.start()
+    else:
+        LOCALSEND.stop()
+    return localsend_status()
+
+
+def reveal_in_folder(path: Path) -> None:
+    if sys.platform != "win32":
+        raise ValueError("Show in folder works on Windows")
+    subprocess.Popen(["explorer", f"/select,{path}"], creationflags=subprocess.CREATE_NO_WINDOW)
 
 
 def chosen_models() -> dict:
@@ -1296,6 +1377,25 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, local_video_files())
         elif path == "/api/sidetap":
             self._json(200, sidetap_status())
+        elif path == "/api/phone-files":
+            self._json(200, {**PHONE_LIBRARY.snapshot(), "pull": PHONE_PULL.status(),
+                             "folder": str(phone_files.DESTINATION)})
+        elif path == "/api/phone-files/thumb":
+            wanted = parse_qs(urlsplit(self.path).query).get("path", [""])[0]
+            thumb = PHONE_LIBRARY.thumbnail(wanted) if phone_files.valid_phone_path(wanted) else None
+            if thumb is None:
+                self.send_error(404)
+                return
+            body = thumb.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "image/jpeg")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "private, max-age=86400")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(body)
+        elif path == "/api/localsend":
+            self._json(200, localsend_status())
         elif path == "/api/link":
             self._json(200, link_supervisor.read_status(STATE))
         elif path == "/api/setup":
@@ -1305,10 +1405,46 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.send_error(404)
 
+    def _phone_files_post(self, path: str) -> None:
+        if path == "/api/phone-files/refresh":
+            PHONE_LIBRARY.refresh()
+            self._json(202, PHONE_LIBRARY.snapshot())
+        elif path == "/api/phone-files/pull":
+            paths = self._body().get("paths")
+            self._json(202, {"pull": PHONE_PULL.start(paths if isinstance(paths, list) else [])})
+        elif path == "/api/phone-files/seen":
+            PHONE_LIBRARY.mark_seen()
+            self._json(200, {})
+        elif path == "/api/phone-files/add-to-queue":
+            selected = received_file(self._body().get("path"))
+            with self._store() as store:
+                release = import_finished_video(store, selected)
+            self._json(201, {"release": release})
+            auto_analysis(release["id"])
+        elif path == "/api/phone-files/reveal":
+            reveal_in_folder(received_file(self._body().get("path")))
+            self._json(200, {})
+        elif path == "/api/localsend/toggle":
+            self._json(200, set_localsend(self._body().get("enabled")))
+        elif path == "/api/localsend/decide":
+            data = self._body()
+            if not isinstance(data.get("sessionId"), str) or not isinstance(data.get("accept"), bool):
+                raise ValueError("Expected a request and a decision")
+            LOCALSEND.decide(data["sessionId"], data["accept"])
+            self._json(200, localsend_status())
+        else:
+            self.send_error(404)
+
     def do_POST(self) -> None:
         if not self._trusted_request():
             return
         path = urlsplit(self.path).path
+        if path.startswith(("/api/phone-files/", "/api/localsend/")):
+            try:
+                self._phone_files_post(path)
+            except (ValueError, OSError, json.JSONDecodeError, subprocess.TimeoutExpired) as exc:
+                self._json(400, {"error": str(exc)})
+            return
         if path == "/api/import-path":
             try:
                 value = self._body().get("path")
@@ -1496,6 +1632,9 @@ def main() -> None:
     watch_thread = threading.Thread(target=WATCHER.run, args=(watch_stop,),
                                     name="video-drop-watch-folder", daemon=True)
     watch_thread.start()
+    with Store(STATE / "video-drop.sqlite") as store:
+        if store.localsend_enabled() and not TEST_MODE:
+            LOCALSEND.start()
     slot_stop = threading.Event()
     slot_thread = threading.Thread(target=slot_post_loop, args=(slot_stop,),
                                    name="video-drop-slot-posts", daemon=True)
@@ -1516,6 +1655,7 @@ def main() -> None:
         recovery_stop.set()
         watch_stop.set()
         slot_stop.set()
+        LOCALSEND.stop()
         server.server_close()
 
 

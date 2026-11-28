@@ -408,6 +408,18 @@ class Store:
                             (json.dumps(checks),))
         return checks
 
+    def localsend_enabled(self) -> bool:
+        row = self.db.execute("SELECT value FROM setting WHERE key='localsend_enabled'").fetchone()
+        return bool(row) and json.loads(row[0]) is True
+
+    def set_localsend_enabled(self, enabled: object) -> bool:
+        if not isinstance(enabled, bool):
+            raise ValueError("Expected an on/off value")
+        with self.db:
+            self.db.execute("INSERT INTO setting(key,value) VALUES('localsend_enabled',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                            (json.dumps(enabled),))
+        return enabled
+
     def platform_hashtags(self) -> dict:
         """Each platform's own hashtags: Settings' values over the defaults."""
         row = self.db.execute("SELECT value FROM setting WHERE key='platform_hashtags'").fetchone()
