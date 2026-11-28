@@ -17,7 +17,35 @@ never does, and how to check the code you run is the code published here.
 - The app's network calls at run time go only to programs on the same
   computer: the local Ollama model server (`127.0.0.1:11434` by default) and
   the phone link on `127.0.0.1:8100`. `tests/test_security_claims.py` fails
-  the build if code gains any other address.
+  the build if code gains any other address. The one exception is the
+  optional LocalSend receiver below, which is off until you switch it on.
+- The optional **LocalSend receiver** (`video_drop/localsend.py`) is the one
+  thing that listens beyond your own computer, so it is off by default. You
+  switch it on in the iPhone view (**Get from iPhone**); the choice is saved
+  and applies again when the app restarts. While it is on:
+  - it listens on `0.0.0.0:53317` (TCP, plain HTTP, LocalSend protocol v2)
+    and joins the multicast group `224.0.0.167:53317` (UDP) so the iPhone's
+    LocalSend app can find this PC. The editor itself stays on
+    `127.0.0.1:4748`. Windows Firewall asks once whether to allow it; allow
+    it on private networks only. Switching it off closes both sockets;
+  - it answers only addresses on a private network (10.0.0.0/8,
+    172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, fc00::/7, fe80::/10) and
+    refuses every other address with 403. It cannot tell a trusted device
+    on that network from another one, so use it on a network you trust;
+  - it shows the device name, file names and sizes in the editor, and a
+    transfer starts only after you press **Accept** there. A request left
+    unanswered for 60 seconds, or declined, is refused. One transfer runs
+    at a time, a device may ask at most 10 times a minute, uploads must
+    come from the address that asked and carry a one-time random token, and
+    each file must be exactly the size announced (and match its SHA-256 when
+    the sender gives one);
+  - it keeps only the base name of each file, writes to a `.part` file in
+    `Videos\Auto iPhone Uploader\From iPhone` and renames it when complete,
+    and refuses a transfer that would leave less than 1 GB free. Received
+    files are never opened, run or added to the queue by themselves;
+  - when another LocalSend device announces itself, the app answers it with
+    one small request to that device (its name and port, no files). Nothing
+    is sent to the internet.
 - The one outside address in the app is a plain link in Settings > Setup to
   this repository on `github.com`. The app never requests it; your browser
   opens it only when you click it.
@@ -91,6 +119,15 @@ never does, and how to check the code you run is the code published here.
   passcode pad is on screen, refuses to type any text that contains it
   anywhere else, and scrubs it from error messages. It is never logged,
   shown in the editor or sent anywhere.
+- **Get from iPhone** reads the iPhone's camera roll over the USB cable with
+  go-ios (`ios fsync tree` and `ios fsync pull` only: nothing is written to,
+  moved or deleted on the phone). It lists the clips, copies the ones you
+  choose to `Videos\Auto iPhone Uploader\From iPhone`, and reads the
+  phone's own Photos database and cached thumbnails to show dates, lengths
+  and previews; copies of them are kept in `.state\phone-library\`. The
+  list is read when you press Refresh and once when the phone connects,
+  never on a timer, and not while a post or phone check is running. A copied
+  clip joins the queue only when you press **Add to queue**.
 - The runners open OneDrive to find the exact video, share it into the app,
   check the signed-in account matches the one you set (when Instagram is on
   another of your signed-in accounts, the runner switches to the one you set
