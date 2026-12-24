@@ -2,15 +2,14 @@
 
 <img src="web/logo.svg" width="64" height="64" alt="iPhone with an upload arrow">
 
-[![Tests](https://github.com/thedevmark/auto-iphone-uploader/actions/workflows/tests.yml/badge.svg)](https://github.com/thedevmark/auto-iphone-uploader/actions/workflows/tests.yml)
-[![CodeQL](https://github.com/thedevmark/auto-iphone-uploader/actions/workflows/codeql.yml/badge.svg)](https://github.com/thedevmark/auto-iphone-uploader/actions/workflows/codeql.yml)
-[![VirusTotal](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fthedevmark%2Fauto-iphone-uploader%2Fbadges%2Fvirustotal.json)](https://github.com/thedevmark/auto-iphone-uploader/blob/badges/virustotal.md)
+[![Tests](https://github.com/koellmann/auto-iphone-uploader/actions/workflows/tests.yml/badge.svg)](https://github.com/koellmann/auto-iphone-uploader/actions/workflows/tests.yml)
+[![CodeQL](https://github.com/koellmann/auto-iphone-uploader/actions/workflows/codeql.yml/badge.svg)](https://github.com/koellmann/auto-iphone-uploader/actions/workflows/codeql.yml)
+[![VirusTotal](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fkoellmann%2Fauto-iphone-uploader%2Fbadges%2Fvirustotal.json)](https://github.com/koellmann/auto-iphone-uploader/blob/badges/virustotal.md)
 
 Finish a video on your Windows PC, write its title and captions once, and let
-your PC post it through the real social apps on your iPhone. Posting from the
-phone apps keeps the quality that platform websites and browser uploaders
-throw away; the
-[4K60 Native Ingest paper](https://github.com/thedevmark/engineering-notes/blob/main/4k60-native-ingest/README.md)
+your PC post it through the real social apps on your iPhone. In my own tests,
+posting from the phone apps kept the most quality; the
+[4K60 Native Ingest paper](https://github.com/koellmann/engineering-notes/blob/main/4k60-native-ingest/README.md)
 has the tests behind that.
 
 **Before you install:** this app taps through social apps on your iPhone.
@@ -141,7 +140,7 @@ verified live on the reference phone, and how to check each item yourself.
 ## Install (Windows, about fifteen minutes)
 
 **Easiest: the installer.** Download `AutoiPhoneUploader-Setup-<version>.exe`
-from the latest [release](https://github.com/thedevmark/auto-iphone-uploader/releases)
+from the latest [release](https://github.com/koellmann/auto-iphone-uploader/releases)
 and run it. It needs no Python and no administrator rights: it installs into
 `%LOCALAPPDATA%\Programs\Auto iPhone Uploader` with its own copy of Python,
 downloads the iPhone connector and the phone control app (each checked
@@ -165,7 +164,7 @@ The installer is built by GitHub Actions from the tagged commit.
 newer yourself):
 
 1. Download `auto-iphone-uploader-<version>.zip` from the latest
-   [release](https://github.com/thedevmark/auto-iphone-uploader/releases)
+   [release](https://github.com/koellmann/auto-iphone-uploader/releases)
    ([check it was built by GitHub](SECURITY.md#verify-a-download)), unzip it
    somewhere you will keep it, open the folder, type `powershell` in the
    address bar and press Enter.
@@ -272,10 +271,10 @@ MIT licensed; see [LICENSE](LICENSE).
 
 <table>
 <tr><td align="center" width="56"><img src=".github/apps/pathos.svg" width="44" alt=""></td><td><a href="https://yourpathos.app"><b>Pathos</b></a><br>Worker-side job search with source-linked roles, evidence-checked resumes, and application tracking.</td></tr>
-<tr><td align="center" width="56"><img src=".github/apps/markskill.svg" width="44" alt=""></td><td><a href="https://github.com/thedevmark/markskill"><b>Markskill</b></a><br>A product-engineering skill for AI agents: trace behavior to its owner, fix root causes, shape interfaces around real tasks, and verify claims with evidence.</td></tr>
-<tr><td align="center" width="56"><img src=".github/apps/alert-alert.svg" width="39" alt=""></td><td><a href="https://github.com/thedevmark/alert-alert"><b>Alert! Alert!</b></a><br>Turn a video URL or local file into a cropped, trimmed stream alert.</td></tr>
+<tr><td align="center" width="56"><img src=".github/apps/markskill.svg" width="44" alt=""></td><td><a href="https://github.com/koellmann/markskill"><b>Markskill</b></a><br>A product-engineering skill for AI agents: trace behavior to its owner, fix root causes, shape interfaces around real tasks, and verify claims with evidence.</td></tr>
+<tr><td align="center" width="56"><img src=".github/apps/alert-alert.svg" width="39" alt=""></td><td><a href="https://github.com/koellmann/alert-alert"><b>Alert! Alert!</b></a><br>Turn a video URL or local file into a cropped, trimmed stream alert.</td></tr>
 <tr><td align="center" width="56"><img src=".github/apps/streamer-online.png" width="44" alt=""></td><td><a href="https://streamer.deutschmark.online"><b>Streamer Online</b></a><br>Build OBS scenes and browser-source overlays with connected streamer tools.</td></tr>
-<tr><td align="center" width="56"><img src=".github/apps/forgetmenot.png" width="32" alt=""></td><td><a href="https://github.com/thedevmark/forgetmenot"><b>ForgetMeNot</b></a><br>A local-first Twitch bot that remembers regulars, callbacks, and stream lore.</td></tr>
+<tr><td align="center" width="56"><img src=".github/apps/forgetmenot.png" width="32" alt=""></td><td><a href="https://github.com/koellmann/forgetmenot"><b>ForgetMeNot</b></a><br>A local-first Twitch bot that remembers regulars, callbacks, and stream lore.</td></tr>
 </table>
 
-<sub>All projects → <a href="https://github.com/thedevmark">github.com/thedevmark</a></sub>
+<sub>All projects → <a href="https://github.com/koellmann">github.com/koellmann</a></sub>
