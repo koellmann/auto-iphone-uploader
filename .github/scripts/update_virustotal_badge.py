@@ -15,7 +15,7 @@ import sys
 from pathlib import Path
 
 SHA256 = re.compile(r"[0-9a-f]{64}\Z")
-REPO = "thedevmark/auto-iphone-uploader"
+REPO = "koellmann/auto-iphone-uploader"
 BADGE_URL = f"https://raw.githubusercontent.com/{REPO}/badges/virustotal.json"
 README_BADGE = (f"[![VirusTotal](https://img.shields.io/endpoint?url={BADGE_URL.replace(':', '%3A').replace('/', '%2F')})]"
                 f"(https://github.com/{REPO}/blob/badges/virustotal.md)")
