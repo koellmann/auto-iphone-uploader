@@ -826,7 +826,7 @@ def read_status(state: Path | None = None) -> dict:
     if not data["alive"]:
         # What a stopped supervisor last wrote is history, not the link: a "ready" left from a
         # previous session was read as ready on 2026-10-05 and 10-06 while nothing ran.
-        data.update(state="stopped", message="The phone link is not running; open the app to start it")
+        data.update(state="stopped", message="The phone link is not running; open the app to start it", needs="")
     return data
 
 
