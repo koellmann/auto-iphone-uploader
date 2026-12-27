@@ -6,7 +6,9 @@
 .DESCRIPTION
   The app runs without administrator rights. When the iPhone's USB data link
   stalls (docs/link-root-cause.md) two repairs need elevation: restarting
-  Apple Mobile Device Service and restarting the iPhone's USB device node.
+  Apple Mobile Device Service and reconnecting the iPhone's USB port.
+  Both first switch on an iPhone that is disabled in Windows. Neither ever
+  disables it.
   This script is the whole elevated surface. It takes NO parameters and reads
   NO arguments: a request is a file named <16 hex chars>.json in the requests
   folder, holding {"command": "<one of the two names below>", "nonce": ..,
@@ -44,8 +46,6 @@ $MinSecondsBetweenActions = 30
 $MaxRequestBytes = 1024
 $AppleServiceName = 'Apple Mobile Device Service'
 $AppleServiceImage = 'AppleMobileDeviceService.exe'
-# The Microsoft Store version has no service: this process runs as the signed-in user and holds the iPhone.
-$AppleStoreImage = 'AppleMobileDeviceProcess.exe'
 # Every iPhone enumerates as USB\VID_05AC&PID_12A8\<serial>; its interfaces carry &MI_nn.
 $IphoneInstancePrefix = 'USB\VID_05AC&PID_12A8\'
 
@@ -91,11 +91,13 @@ function Set-RateStamp {
 # ---- the two repairs: fixed commands, no caller input ------------------------------
 
 function Restart-AppleService {
+    # A disabled iPhone explains the missing link by itself: switched on, it needs no service restart.
     $repairs = New-Object System.Collections.Generic.List[string]
-    try { [void](Repair-DisabledIphone $repairs) } catch { $repairs.Add("repair check failed: $($_.Exception.Message)") }
-    $result = Restart-AppleServiceOnly
-    if ($repairs.Count -gt 0) { $result.detail = (($repairs -join '; ') + '; ' + $result.detail) }
-    return $result
+    try {
+        $enabled = Repair-DisabledIphone $repairs
+        if ($repairs.Count -gt 0) { return @{ ok = $enabled; detail = ($repairs -join '; ') } }
+    } catch { }
+    return Restart-AppleServiceOnly
 }
 
 function Restart-AppleServiceOnly {
@@ -148,8 +150,7 @@ function Get-IphoneNodes {
 }
 
 function Enable-IphoneNode([string]$id, $steps) {
-    # Never leave the iPhone disabled (2026-11-15: a reset that disabled it and then failed to
-    # enable it cut the phone off until an administrator enabled it by hand). Enable, check, retry.
+    # A disabled iPhone stays cut off until an administrator enables it. Enable, check, retry.
     for ($try = 1; $try -le 5; $try++) {
         try { Enable-PnpDevice -InstanceId $id -Confirm:$false -ErrorAction Stop } catch { }
         Start-Sleep -Seconds 2
@@ -207,55 +208,14 @@ public static extern bool DeviceIoControl(Microsoft.Win32.SafeHandles.SafeFileHa
 }
 
 function Restart-IphoneUsbDevice {
+    $steps = New-Object System.Collections.Generic.List[string]
     $devices = @(Get-IphoneNodes)
     if ($devices.Count -eq 0) { return @{ ok = $false; detail = 'no iPhone USB device node is present' } }
-    $steps = New-Object System.Collections.Generic.List[string]
     $allOk = Repair-DisabledIphone $steps
-    # Apple Mobile Device Service holds the iPhone open; with it running Windows answers a live
-    # restart with "reboot needed" (3010). Stop it first, reset, then start it again.
-    $service = Get-Service -Name $AppleServiceName -ErrorAction SilentlyContinue
-    if ($service -and $service.Status -ne 'Stopped') {
-        try { Stop-Service -Name $AppleServiceName -Force -ErrorAction Stop; $steps.Add('service stopped') }
-        catch { $steps.Add("service stop failed: $($_.Exception.Message)") }
-    }
-    if (-not $service) {
-        # The app starts it again in the user's session; SYSTEM cannot.
-        & "$env:SystemRoot\System32\taskkill.exe" /F /IM $AppleStoreImage 2>&1 | Out-Null
-        $steps.Add('Store version: USB process stopped')
-    }
-    try {
-        foreach ($device in Get-IphoneNodes) {
-            # The instance id comes from Windows' own enumeration above, never from the request.
-            $id = $device.InstanceId
-            $serial = $id.Substring($IphoneInstancePrefix.Length)
-            if (Invoke-IphonePortCycle $id $steps) { continue }
-            $output = & "$env:SystemRoot\System32\pnputil.exe" /restart-device "$id" 2>&1 | Out-String
-            $code = $LASTEXITCODE
-            if ($code -eq 0) {
-                $steps.Add("restarted USB node for serial ending $($serial.Substring([Math]::Max(0, $serial.Length - 4)))")
-                continue
-            }
-            # pnputil /restart-device needs Windows 10 2004+; disable/enable is the older equivalent.
-            $steps.Add("pnputil exit $code ($($output.Trim() -replace '\s+', ' ')); trying disable/enable")
-            try {
-                Disable-PnpDevice -InstanceId $id -Confirm:$false -ErrorAction Stop
-                Start-Sleep -Seconds 2
-            } catch {
-                $steps.Add("disable failed: $($_.Exception.Message)")
-            } finally {
-                if (-not (Enable-IphoneNode $id $steps)) { $allOk = $false }
-            }
-        }
-    } finally {
-        if ($service) {
-            try {
-                Start-Service -Name $AppleServiceName -ErrorAction Stop
-                $steps.Add('service started')
-            } catch {
-                $allOk = $false
-                $steps.Add("service start failed: $($_.Exception.Message)")
-            }
-        }
+    foreach ($device in @(Get-IphoneNodes)) {
+        # The instance id comes from Windows' own enumeration above, never from the request.
+        # Apple's program keeps running: stopping it makes it lose a phone it still lists.
+        if (-not (Invoke-IphonePortCycle $device.InstanceId $steps)) { $allOk = $false }
     }
     return @{ ok = $allOk; detail = ($steps -join '; ') }
 }

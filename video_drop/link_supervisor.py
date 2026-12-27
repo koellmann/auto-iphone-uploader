@@ -109,7 +109,8 @@ class Observation:
     # "stalled" (phone listed, lockdown AND WDA timed out), None (not probed: WDA was up, or the
     # phone is off the bus, or the probe could not tell). Only probed while WDA is not answering.
     pipe: str | None = None
-    helper_available: bool = False  # the USB recovery helper (usb_helper) is installed on this PC
+    helper_available: bool = False  # the USB recovery helper on this PC may reconnect the phone's port
+    helper_enables: bool = False  # it is installed, any version: enough to switch a disabled iPhone on again
     on_bus: bool | None = None  # Windows still has the phone's USB node (only probed while device_present is False)
     disabled: bool = False  # the phone's USB node is switched off in Windows (Device Manager)
     # Apple's number for this USB attachment. It goes up on every reconnect, so a changed number names a drop
@@ -117,7 +118,7 @@ class Observation:
     device_id: int | None = None
     direct: bool = False  # the driver answered over Apple's connection while the port forward did not
     runner_phase: str = ""  # from the runner's log: "waiting" (iOS holds it back), "running", "" (cannot tell)
-    user_restart: bool = False  # Apple's program is the Store version, which this user may restart
+    apple_down: bool = False  # Apple's USB program does not run at all
 
 
 # What a dead runner's last error means for the person holding the phone.
@@ -153,9 +154,16 @@ def runner_hint(error: str) -> str:
 
 @dataclass(frozen=True)
 class Policy:
-    # Seconds a phone may stay on the bus without Apple's USB program listing it, before each restart of it.
-    lost_waits: tuple[float, ...] = (12.0, 45.0, 600.0, 1800.0)
+    # Windows has the phone, Apple's USB program does not list it. After `lost_grace` a person is asked to unlock
+    # it, because iOS holds USB data back until then. Restarting Apple's program made a phone it still listed
+    # disappear 6 times out of 6, so it happens only here, only after that wait, and once per loss; then the
+    # port is reconnected once; then only a replug is left.
+    lost_grace: float = 12.0
+    lost_unlock_wait: float = 120.0
+    lost_restart_wait: float = 45.0
+    lost_reset_wait: float = 60.0
     enable_interval: float = 35.0  # the USB helper takes one request every 30s
+    enable_tries: int = 3
     # iOS kills the WDA runner ~39s after a video surface wedges it (10:47:40 ->
     # 10:48:18 and 11:24:32 -> 11:25:11, tunnel healthy both times).
     # The Home press has to land well inside that, so the tick is short, WDA is
@@ -204,13 +212,11 @@ class Policy:
     # The pipe-stall ladder (docs/usb-recovery-helper.md). A stall is called after this many
     # consecutive "stalled" pipe probes (lockdown and WDA both timed out, phone still listed);
     # the WDA probe ahead of it is 4s and the two raw probes 2s each, so three ticks is ~30s
-    # of a silent pipe. Then: wait `stall_wait` for it to clear on its own (none of the six
-    # observed stalls did, so this is short), restart Apple Mobile Device Service and give
-    # lockdown `stall_verify` to answer, restart the phone's USB device node and give it
-    # `stall_usb_verify` (Windows re-enumerates the port and usbmuxd re-attaches), then replug.
+    # of a silent pipe. Then: wait `stall_wait` for it to clear on its own, reconnect the phone's
+    # USB port once and give it `stall_usb_verify` (Windows re-enumerates the port and usbmuxd
+    # re-attaches), then replug. Apple's program is left alone: the phone is still listed.
     stall_probes: int = 3
     stall_wait: float = 30.0
-    stall_verify: float = 45.0
     stall_usb_verify: float = 60.0
 
 
@@ -234,25 +240,20 @@ WEDGED = "wedged"
 NEEDS_REPLUG = "needs-replug"
 EXTERNAL_TUNNEL_DOWN = "external-tunnel-down"
 PIPE_STALL = "pipe-stall"  # the ladder's first step: waiting for the stall to clear by itself
-PIPE_STALL_SERVICE = "pipe-stall-service"  # restarting Apple Mobile Device Service through the helper
-PIPE_STALL_USB = "pipe-stall-usb"  # restarting the phone's USB device node through the helper
+PIPE_STALL_USB = "pipe-stall-usb"  # reconnecting the phone's USB port through the helper
 
 FAST_STATES = (STARTING, UNPLUGGED, WAITING_TUNNEL, RECOVERING_TUNNEL, RECOVERING_RUNNER)
 
 TUNNEL_MODES = ("userspace", "kernel", "pmd3")
 
 # The ladder's steps in order; "failed" is the terminal one (the replug message).
-LADDER_STEPS = ("wait", "service", "usb", "failed")
-LADDER_ACTIONS = {"service": "restart_apple_service", "usb": "restart_usb_device"}
-HELPER_HINT = ("The app could not try the automatic fixes because the USB recovery helper is not installed: "
-               "run scripts\\install_windows.ps1 -InstallUsbHelper once (it asks for administrator rights) so the "
-               "app can restart Apple's USB service and reset the phone's USB port by itself next time.")
+LADDER_STEPS = ("wait", "usb", "failed")
+HELPER_HINT = ("The app could not reconnect the port by itself because the USB recovery helper is missing or out of date: "
+               "run scripts\\install_windows.ps1 -InstallUsbHelper once (it asks for administrator rights).")
 
 MESSAGES = {
     PIPE_STALL: "Phone link paused: the phone's USB data link stopped answering while it stays plugged in. "
-                "Waiting a moment in case it clears by itself…",
-    PIPE_STALL_SERVICE: "Phone link paused: restarting Apple's USB service (Apple Mobile Device Service) to revive "
-                        "the phone's USB link…",
+                "Unlock the iPhone; waiting a moment in case it clears…",
     PIPE_STALL_USB: "Phone link paused: resetting the phone's USB port (like a replug, without touching the "
                     "cable)…",
     EXTERNAL_TUNNEL_DOWN: "The externally started tunnel is not answering: restart it in its admin terminal "
@@ -268,10 +269,12 @@ MESSAGES = {
 }
 
 
-LOST_MESSAGE = ("Phone link paused: the phone is plugged in, but Apple's USB program lost it. "
-                "Restarting that program…")
-LOST_NEEDS_UNLOCK = ("Unlock the phone: iOS holds back USB data after a drop until it is unlocked. "
-                     "If it stays lost, unplug and replug it, then restart the PC")
+LOST_MESSAGE = "Phone link paused: the phone is plugged in, but Apple's USB program does not list it yet. Recovering…"
+LOST_UNLOCK = ("Unlock the iPhone: it is plugged in, but it holds its USB data back until it is unlocked. "
+               "The link resumes by itself")
+LOST_RESTARTING = "Phone link paused: restarting Apple's USB program once, so that it looks for the phone again…"
+LOST_REPLUG = ("Unplug the iPhone, plug it in again and unlock it: Apple's USB program does not find it. "
+               "If that does not help, restart the PC")
 LOCKED_MESSAGE = ("Phone link paused: unlock the iPhone. If it asks for the passcode to allow UI automation, "
                   "type it on the phone")
 DISABLED_MESSAGE = "Phone link paused: the iPhone is switched off in Windows. Switching it on again…"
@@ -287,7 +290,10 @@ class Decider:
         self.clock = clock
         self.state = STARTING
         self.lost_since: float | None = None
-        self.lost_restarts = 0
+        # Each repair runs once per loss. Only a driver that answered again ends a loss: the port reconnect itself
+        # makes the phone leave and return, which must not earn another try.
+        self.apple_restarted_at: float | None = None
+        self.port_reset_at: float | None = None
         self.route_failures = 0
         self.route_dead_since: float | None = None
         self.last_route_ok: bool | None = None
@@ -311,6 +317,7 @@ class Decider:
         self.device_id: int | None = None
         self.usb_returned_at: float | None = None
         self.next_enable = 0.0
+        self.enables = 0
         self.stale_since: float | None = None
         self.next_direct = 0.0
         self.direct_restarts = 0
@@ -390,31 +397,20 @@ class Decider:
                 self._end_stall()
             self.state = UNPLUGGED
             if obs.disabled:
-                if not obs.helper_available:
+                if not obs.helper_enables or self.enables >= policy.enable_tries and now >= self.next_enable:
                     return Decision(UNPLUGGED, DISABLED_BY_HAND, detail="disabled in Windows", needs=NEEDS_ENABLE)
                 actions = []
                 if now >= self.next_enable:
                     self.next_enable = now + policy.enable_interval
+                    self.enables += 1
                     actions = ["enable_iphone"]
                 return Decision(UNPLUGGED, DISABLED_MESSAGE, actions, detail="disabled in Windows")
             if not obs.on_bus:
                 self.lost_since = None
                 return Decision(UNPLUGGED, MESSAGES[UNPLUGGED], needs=NEEDS_PLUG)
-            if self.lost_since is None:
-                self.lost_since, self.lost_restarts = now, 0
-            if self.lost_restarts >= len(policy.lost_waits):
-                return Decision(UNPLUGGED, LOST_NEEDS_UNLOCK, needs=NEEDS_UNLOCK,
-                                detail="Apple's USB program still does not list the phone")
-            if now - self.lost_since < policy.lost_waits[self.lost_restarts]:
-                if self.lost_restarts >= 2:  # both repairs ran and failed; the later ones are only another try
-                    return Decision(UNPLUGGED, LOST_NEEDS_UNLOCK, needs=NEEDS_UNLOCK,
-                                    detail="Apple's USB program still does not list the phone")
-                return Decision(UNPLUGGED, LOST_MESSAGE, detail="Windows has the phone, Apple's USB program does not")
-            self.lost_restarts += 1
-            deeper = self.lost_restarts > 1 and obs.helper_available
-            return Decision(UNPLUGGED, LOST_MESSAGE, ["reset_lost_usb" if deeper else "restart_apple_usb"],
-                            detail="Windows has the phone, Apple's USB program does not")
+            return self._lost(now, obs)
         self.lost_since = None
+        self.enables = 0
         blinked = (self.device_seen and None not in (obs.device_id, self.device_id)
                    and obs.device_id != self.device_id)
         if obs.device_id is not None:
@@ -461,9 +457,8 @@ class Decider:
         if not obs.tunnel_entry and answering:
             # The runner lives on this tunnel, so an answering driver proves it. All nine daemon restarts made
             # on a missing entry while the driver answered killed a working link.
-            self.entry_misses = self.wedged_ticks = self.releases = self.runner_restarts = 0
-            self.state = READY
-            return Decision(READY, MESSAGES[READY], detail="the tunnel list is silent; the driver answers")
+            self.entry_misses = 0
+            return self._ready("the tunnel list is silent; the driver answers")
         if not obs.tunnel_entry:
             since = max(filter(None, (self.tunnel_started_at, self.device_returned_at)), default=self.started_at)
             if now - since < policy.entry_grace:
@@ -526,12 +521,7 @@ class Decider:
         wda = obs.wda if obs.runwda_alive else "down"
 
         if wda == "up":
-            self.wedged_ticks = 0
-            self.releases = 0
-            self.runner_restarts = 0
-            self.direct_restarts = 0
-            self.state = READY
-            return Decision(READY, MESSAGES[READY])
+            return self._ready()
 
         if obs.direct and obs.runwda_alive and self.direct_restarts < policy.direct_tries:
             # The driver works; only the port forward points at a USB connection that is gone.
@@ -630,6 +620,38 @@ class Decider:
         self.state = RECOVERING_RUNNER
         return Decision(RECOVERING_RUNNER, MESSAGES[RECOVERING_RUNNER], actions, detail="waiting out runner backoff")
 
+    def _lost(self, now: float, obs: Observation) -> Decision:
+        """Windows has the phone, Apple's USB program does not list it: ask, one restart, one reconnect, replug."""
+        policy = self.policy
+        if self.lost_since is None:
+            self.lost_since = now
+        lost_for = now - self.lost_since
+        detail = f"Windows has the phone, Apple's USB program does not list it ({lost_for:.0f}s)"
+        if lost_for < policy.lost_grace:
+            return Decision(UNPLUGGED, LOST_MESSAGE, detail=detail)
+        # A program that does not run cannot list any phone, locked or not: start it without asking first.
+        asked = lost_for >= policy.lost_grace + policy.lost_unlock_wait
+        if self.apple_restarted_at is None:
+            if not asked and not obs.apple_down:
+                return Decision(UNPLUGGED, LOST_UNLOCK, detail=detail, needs=NEEDS_UNLOCK)
+            self.apple_restarted_at = now
+            return Decision(UNPLUGGED, LOST_RESTARTING, ["restart_apple_usb"], detail=detail,
+                            needs=NEEDS_UNLOCK if asked else "")
+        if not asked or now - self.apple_restarted_at < policy.lost_restart_wait:
+            return Decision(UNPLUGGED, LOST_UNLOCK, detail=detail, needs=NEEDS_UNLOCK)
+        if self.port_reset_at is None and obs.helper_available:
+            self.port_reset_at = now
+            return Decision(UNPLUGGED, MESSAGES[PIPE_STALL_USB], ["reset_port"], detail=detail, needs=NEEDS_UNLOCK)
+        if self.port_reset_at is not None and now - self.port_reset_at < policy.lost_reset_wait:
+            return Decision(UNPLUGGED, LOST_UNLOCK, detail=detail, needs=NEEDS_UNLOCK)
+        return Decision(UNPLUGGED, LOST_REPLUG, detail=detail + "; every automatic step ran once", needs=NEEDS_CABLE)
+
+    def _ready(self, detail: str = "") -> Decision:
+        self.wedged_ticks = self.releases = self.runner_restarts = self.direct_restarts = 0
+        self.apple_restarted_at = self.port_reset_at = None
+        self.state = READY
+        return Decision(READY, MESSAGES[READY], detail=detail)
+
     def _settling(self, now: float) -> bool:
         """The phone just reconnected and its driver has not been started again since."""
         back = self.usb_returned_at
@@ -718,30 +740,31 @@ class Decider:
                 limit = self._scale(policy.stall_wait, obs.busy)
                 if elapsed < limit:
                     self.state = PIPE_STALL
-                    return Decision(PIPE_STALL, MESSAGES[PIPE_STALL],
+                    return Decision(PIPE_STALL, MESSAGES[PIPE_STALL], needs=NEEDS_UNLOCK,
                                     detail=f"pipe stalled {stalled_for:g}s; waiting {elapsed:g}s of {limit:g}s")
                 self._ladder_next(now, "did not clear on its own")
                 continue
-            if step in LADDER_ACTIONS:
-                state = PIPE_STALL_SERVICE if step == "service" else PIPE_STALL_USB
-                action = LADDER_ACTIONS[step]
-                verify = policy.stall_verify if step == "service" else policy.stall_usb_verify
+            if step == "usb":
                 if not lad["sent"]:
-                    if not obs.helper_available and not (step == "service" and obs.user_restart):
-                        self._ladder_next(now, "skipped: USB recovery helper not installed")
+                    if self.port_reset_at is not None:
+                        self._ladder_next(now, "skipped: the port was already reconnected once in this loss")
+                        continue
+                    if not obs.helper_available:
+                        self._ladder_next(now, "skipped: USB recovery helper not installed or out of date")
                         continue
                     lad["sent"] = True
-                    self.state = state
-                    return Decision(state, MESSAGES[state], [action],
-                                    detail=f"pipe stalled {stalled_for:g}s; step '{step}'")
+                    self.port_reset_at = now
+                    self.state = PIPE_STALL_USB
+                    return Decision(PIPE_STALL_USB, MESSAGES[PIPE_STALL_USB], ["reset_port"],
+                                    detail=f"pipe stalled {stalled_for:g}s; step 'usb'")
                 if lad.get("result") == "failed":
                     self._ladder_next(now, f"helper failed: {lad.get('result_detail', '')}")
                     continue
-                if elapsed < verify:
-                    self.state = state
-                    return Decision(state, MESSAGES[state],
-                                    detail=f"waiting for lockdown to answer ({elapsed:g}s of {verify:g}s)")
-                self._ladder_next(now, f"lockdown still silent {verify:g}s after {action}")
+                if elapsed < policy.stall_usb_verify:
+                    self.state = PIPE_STALL_USB
+                    return Decision(PIPE_STALL_USB, MESSAGES[PIPE_STALL_USB],
+                                    detail=f"waiting for lockdown to answer ({elapsed:g}s of {policy.stall_usb_verify:g}s)")
+                self._ladder_next(now, f"lockdown still silent {policy.stall_usb_verify:g}s after the reconnect")
                 continue
             # "failed": every step ran (or was skipped); only a replug is left. The ladder record
             # stays so the stall is not re-judged from scratch every tick; it ends when lockdown
@@ -1040,11 +1063,12 @@ class Runner:
         # (~50-100 ms on Windows), so the status payload reuses them instead of asking again.
         self.last_pids: dict[str, str] = {}
         self.device_id: int | None = None  # Apple's number for the current USB attachment
+        self.apple_down = False
         self.proven = False  # the driver answered since the last start: its bundle and developer image are fine
         self.health: dict = {}  # power, port and signing, refreshed on a thread of its own
         self.beat = 0
         self.driver_starts = 0  # a flow that sees this number change knows its app is no longer in front
-        self._helper: tuple[float, bool] = (float("-inf"), False)  # (checked at, installed)
+        self._helper: tuple[float, bool, bool] = (float("-inf"), False, False)  # (checked at, installed, current)
         self.helper_check_interval = 300.0
 
         # One owner: the driver's files (pids, logs, wda_session, the activity
@@ -1072,10 +1096,11 @@ class Runner:
         """Does Apple's USB program list the phone? Asked over its own socket: `ios list` is a process start,
         and on a loaded PC that took longer than its 10s limit while the phone was fine."""
         status, _ms, devices = link_probe.mux_list_devices(2.0)
+        self.apple_down = status == "ConnectionRefusedError"
         if status != "ok":
             self.device_id = None
             # Refused means the program does not run at all, so nothing can list the phone.
-            return False if status == "ConnectionRefusedError" else None
+            return False if self.apple_down else None
         self.device_id = link_probe.usb_device_id(devices, self.config.SIDETAP_UDID)
         return self.device_id is not None
 
@@ -1218,19 +1243,23 @@ class Runner:
         self.last_pipe = row
         return row["pipe"] if row["pipe"] in (pipe_stall.PIPE_OK, pipe_stall.PIPE_STALLED) else None
 
-    def helper_available(self, *, refresh: bool = False) -> bool:
-        """Is the USB recovery helper installed (cached; a schtasks query is ~100ms)."""
-        checked, installed = self._helper
+    def helper_status(self, *, refresh: bool = False) -> tuple[bool, bool]:
+        """(installed, current version) of the USB recovery helper, cached; a schtasks query is ~100ms.
+
+        An older helper also ends Apple's program when it reconnects the port, so only the current one may."""
+        checked, installed, current = self._helper
         now = time.monotonic()
         if refresh or now - checked >= self.helper_check_interval:
             from . import usb_helper
 
             try:
-                installed = bool(usb_helper.status().get("installed"))
+                status = usb_helper.status()
+                installed = bool(status.get("installed"))
+                current = installed and status.get("version") == usb_helper.HELPER_VERSION
             except Exception:
-                installed = False
-            self._helper = (now, installed)
-        return installed
+                installed = current = False
+            self._helper = (now, installed, current)
+        return installed, current
 
     def proc_alive(self, name: str) -> bool:
         return self.device.proc_status(name) == "running"
@@ -1286,12 +1315,13 @@ class Runner:
                 pids["tunnel"] = self.device.proc_status("tunnel")
         self.last_pids = pids
         present = self.device_present()
-        on_bus, disabled = None, False
+        on_bus, disabled, apple_down = None, False, False
         from . import apple_usb
         if present is False:
             wda = "down"
             on_bus = apple_usb.windows_sees_phone(self.config.SIDETAP_UDID)
             disabled = bool(on_bus) and apple_usb.phone_disabled(self.config.SIDETAP_UDID)
+            apple_down = bool(on_bus) and self.apple_down
         # The pipe probe only runs while WDA is silent: an answering WDA already proves the pipe,
         # and a broken link pays at most ~4s here (two 2s probes) before anything else.
         pipe: str | None = "ok" if wda == "up" else None
@@ -1317,17 +1347,17 @@ class Runner:
             if time.monotonic() - self.last_route_probe >= interval:
                 route = self.route_ok()
                 self.last_route_probe = time.monotonic()
+        installed, current = self.helper_status(refresh=pipe == "stalled" and self.decider.ladder is None)
         return Observation(device_present=present, on_bus=on_bus, disabled=disabled, device_id=self.device_id,
                            direct=direct, runner_phase=self.runner_phase() if runwda_alive and wda != "up" else "",
-                           user_restart=pipe == "stalled" and not apple_usb.has_service() and apple_usb.store_version(),
+                           apple_down=apple_down,
                            tunnel_alive=tunnel_alive, tunnel_entry=entry is not None,
                            tunnel_listening=listening,
                            route_ok=route, runwda_alive=runwda_alive,
                            forwards_alive=all(pids[name] == "running" for name in self.forward_names),
                            wda=wda, activity_landed=self.activity_landed(), busy=busy,
                            runner_error="" if runwda_alive else self.runner_error(),
-                           pipe=pipe, helper_available=self.helper_available(refresh=pipe == "stalled"
-                                                                                     and self.decider.ladder is None))
+                           pipe=pipe, helper_available=current, helper_enables=installed)
 
     # -- actions --
 
@@ -1471,48 +1501,34 @@ class Runner:
         self.decider.released()
         return "pressed Home" if ok else "Home press failed"
 
-    def _helper_step(self, command: str) -> str:
-        """One privileged ladder step through the USB recovery helper; the verdict stays with lockdown."""
+    def reset_port(self) -> str:
+        """Reconnect the phone's USB port through the helper; the verdict stays with lockdown."""
         from . import usb_helper
 
         started = time.monotonic()
         try:
-            result = usb_helper.request(command)
+            result = usb_helper.request("restart-usb-device")
         except Exception as exc:
             result = {"ok": False, "detail": f"helper call failed: {exc}"}
         self.decider.ladder_step_result(result.get("ok"), str(result.get("detail") or ""))
         verdict = {True: "done", False: "failed", None: "no reply"}[result.get("ok")]
-        return f"helper {command}: {verdict} ({result.get('detail', '')}) in {time.monotonic() - started:.1f}s"
+        return f"USB port reconnect {verdict} ({result.get('detail', '')}) in {time.monotonic() - started:.1f}s"
 
     def restart_apple_usb(self) -> str:
-        from . import apple_usb
+        """Restart (or start) Apple's program, checked once more: never while it lists the phone."""
+        from . import apple_usb, usb_helper
+        if self.device_present() is not False:
+            return "Apple's USB program lists the phone again or does not answer yet; not restarted"
+        if apple_usb.has_service():
+            result = usb_helper.request("restart-apple-service")
+            return f"Apple's service: {result.get('detail', '')}"
         return apple_usb.restart()
 
-    def reset_lost_usb(self) -> str:
-        """Reset the phone's USB node (elevated, through the helper), then Apple's program reads the bus afresh."""
-        from . import apple_usb, usb_helper
-        result = usb_helper.request("restart-usb-device")
-        return f"USB reset {'done' if result.get('ok') else 'failed'} ({result.get('detail', '')}); " + apple_usb.restart(stopped=True)
-
     def enable_iphone(self) -> str:
-        """Both helper commands first switch a disabled iPhone on again; this one does not reset it afterwards."""
+        """The helper first switches a disabled iPhone on, whichever command it gets."""
         from . import usb_helper
         result = usb_helper.request("restart-apple-service")
         return f"enable the iPhone: {result.get('detail', '')}"
-
-    def restart_apple_service(self) -> str:
-        from . import apple_usb
-        if apple_usb.has_service() or not apple_usb.store_version():
-            return self._helper_step("restart-apple-service")
-        self.decider.ladder_step_result(None, "Store version")
-        return apple_usb.restart()
-
-    def restart_usb_device(self) -> str:
-        from . import apple_usb
-        text = self._helper_step("restart-usb-device")
-        if not apple_usb.has_service() and apple_usb.store_version():
-            text += "; " + apple_usb.restart(stopped=True)  # the helper ends this program and cannot start it for a user
-        return text
 
     def apply(self, action: str) -> str:
         return {
@@ -1520,8 +1536,7 @@ class Runner:
             "refresh_tunnel": self.refresh_tunnel,
             "start_runwda": self.start_runwda, "restart_runwda": self.restart_runwda,
             "start_forwards": self.start_forwards, "release_springboard": self.release_springboard,
-            "restart_apple_service": self.restart_apple_service, "restart_usb_device": self.restart_usb_device,
-            "restart_apple_usb": self.restart_apple_usb, "reset_lost_usb": self.reset_lost_usb,
+            "restart_apple_usb": self.restart_apple_usb, "reset_port": self.reset_port,
             "enable_iphone": self.enable_iphone,
         }[action]()
 
@@ -1560,8 +1575,7 @@ class Runner:
                 {"start_tunnel": self.decider.tunnel_started, "restart_tunnel": self.decider.tunnel_started,
                  "start_runwda": self.decider.runner_started, "restart_runwda": self.decider.runner_started,
                  "release_springboard": self.decider.released,
-                 "restart_apple_service": lambda: self.decider.ladder_step_result(None, "observe only"),
-                 "restart_usb_device": lambda: self.decider.ladder_step_result(None, "observe only"),
+                 "reset_port": lambda: self.decider.ladder_step_result(None, "observe only"),
                  }.get(action, lambda: None)()
                 continue
             try:

@@ -16,7 +16,7 @@ from unittest import mock
 
 from video_drop import link_probe, link_supervisor, pipe_stall
 from video_drop.link_supervisor import (
-    NEEDS_REPLUG, PIPE_STALL, PIPE_STALL_SERVICE, PIPE_STALL_USB, READY, RECOVERING_RUNNER, UNPLUGGED,
+    NEEDS_REPLUG, PIPE_STALL, PIPE_STALL_USB, READY, RECOVERING_RUNNER, UNPLUGGED,
     WAITING_TUNNEL, WEDGED, Decider, Observation, Policy,
 )
 
@@ -49,8 +49,7 @@ def bookkeeping(decider):
     table = {"start_tunnel": decider.tunnel_started, "restart_tunnel": decider.tunnel_started,
              "start_runwda": decider.runner_started, "restart_runwda": decider.runner_started,
              "release_springboard": decider.released,
-             "restart_apple_service": lambda: decider.ladder_step_result(None, ""),
-             "restart_usb_device": lambda: decider.ladder_step_result(None, "")}
+             "reset_port": lambda: decider.ladder_step_result(None, "")}
     return lambda action: table.get(action, lambda: None)()
 
 
@@ -108,68 +107,59 @@ class LadderTests(unittest.TestCase):
         self.assertEqual({d.state for d in decisions}, {UNPLUGGED})
         self.assertIsNone(self.decider.ladder)
 
-    def test_ladder_walks_wait_service_usb_then_replug_with_timings(self):
+    def test_ladder_walks_wait_usb_then_replug_with_timings(self):
         policy = self.policy
         # (a) the stall gets a short bounded wait
         steps(self.decider, self.clock, STALLED, policy.stall_probes)
         waiting = steps(self.decider, self.clock, STALLED, self.within(policy.stall_wait))
         self.assertEqual({d.state for d in waiting}, {PIPE_STALL})
         self.assertEqual(actions(waiting), [])
-        # (b) Apple Mobile Device Service, then lockdown is given stall_verify
-        service = steps(self.decider, self.clock, STALLED, 1)[0]
-        self.assertEqual(service.state, PIPE_STALL_SERVICE)
-        self.assertEqual(service.actions, ["restart_apple_service"])
-        self.assertIn("Apple Mobile Device Service", service.message)
-        self.decider.ladder_step_result(True, "started: Running")
-        verifying = steps(self.decider, self.clock, STALLED, self.within(policy.stall_verify))
-        self.assertEqual({d.state for d in verifying}, {PIPE_STALL_SERVICE})
-        self.assertEqual(actions(verifying), [])
-        # (c) the USB device node
+        self.assertEqual({d.needs for d in waiting}, {"unlock"})
+        # (b) the USB port, once; Apple's program still lists the phone and is left alone
         usb = steps(self.decider, self.clock, STALLED, 1)[0]
         self.assertEqual(usb.state, PIPE_STALL_USB)
-        self.assertEqual(usb.actions, ["restart_usb_device"])
+        self.assertEqual(usb.actions, ["reset_port"])
         self.assertIn("USB port", usb.message)
-        self.decider.ladder_step_result(True, "restarted USB node")
+        self.decider.ladder_step_result(True, "reconnected hub port 2")
         # The reset re-enumerates the phone: a brief absence is the step working, not a replug.
         steps(self.decider, self.clock, Observation(device_present=False, tunnel_alive=True), 1)
         self.assertIsNotNone(self.decider.ladder)
         verifying = steps(self.decider, self.clock, STALLED, self.within(policy.stall_usb_verify) - 1)
         self.assertEqual(actions(verifying), [])
         self.assertEqual({d.state for d in verifying}, {PIPE_STALL_USB})
-        # (d) only now the replug message, with every step's seconds in the record
+        # (c) only now the replug message, with every step's seconds in the record
         failed = steps(self.decider, self.clock, STALLED, 1)[-1]
         self.assertEqual(failed.state, NEEDS_REPLUG)
         self.assertIn("replug", failed.message.lower())
-        self.assertNotIn("helper is not installed", failed.message)
+        self.assertNotIn("recovery helper", failed.message)
         report = self.decider.stall_reports[-1]
         self.assertFalse(report["recovered"])
-        self.assertEqual([s["step"] for s in report["steps"]], ["wait", "service", "usb"])
+        self.assertEqual([s["step"] for s in report["steps"]], ["wait", "usb"])
         self.assertGreaterEqual(report["steps"][0]["seconds"], policy.stall_wait)
-        self.assertGreaterEqual(report["steps"][1]["seconds"], policy.stall_verify)
-        self.assertGreaterEqual(report["steps"][2]["seconds"], policy.stall_usb_verify)
+        self.assertGreaterEqual(report["steps"][1]["seconds"], policy.stall_usb_verify)
         self.assertIn("did not clear", report["steps"][0]["outcome"])
         for step in report["steps"][1:]:
             self.assertIn("lockdown still silent", step["outcome"])
-        self.assertGreater(report["stallSeconds"], policy.stall_wait + policy.stall_verify + policy.stall_usb_verify)
+        self.assertGreater(report["stallSeconds"], policy.stall_wait + policy.stall_usb_verify)
         # The ladder is not restarted from scratch while the stall persists: no more helper calls.
         more = steps(self.decider, self.clock, STALLED, 20)
         self.assertEqual(actions(more), [])
         self.assertEqual({d.state for d in more}, {NEEDS_REPLUG})
         self.assertEqual(len(self.decider.stall_reports), 1)
 
-    def test_service_restart_that_revives_lockdown_ends_the_ladder_and_rebuilds_the_link(self):
+    def test_a_reconnect_that_revives_lockdown_ends_the_ladder_and_rebuilds_the_link(self):
         policy = self.policy
         steps(self.decider, self.clock, STALLED, policy.stall_probes + self.within(policy.stall_wait) + 1)
-        self.assertEqual(self.decider.ladder["step"], "service")
-        self.decider.ladder_step_result(True, "stopped; started: Running")
+        self.assertEqual(self.decider.ladder["step"], "usb")
+        self.decider.ladder_step_result(True, "reconnected hub port 2")
         self.clock.advance(12)
         back = steps(self.decider, self.clock, PIPE_BACK, 1)[0]
         self.assertEqual(back.state, WAITING_TUNNEL)
         self.assertEqual(back.actions, ["start_forwards"])  # the forwards were bound to the stalled connection
         self.assertIsNotNone(back.ladder)
         self.assertTrue(back.ladder["recovered"])
-        self.assertEqual(back.ladder["recoveredBy"], "service")
-        self.assertEqual([s["step"] for s in back.ladder["steps"]], ["wait", "service"])
+        self.assertEqual(back.ladder["recoveredBy"], "usb")
+        self.assertEqual([s["step"] for s in back.ladder["steps"]], ["wait", "usb"])
         self.assertIn("lockdown answered", back.ladder["steps"][-1]["outcome"])
         self.assertIn("pipe stall cleared after", back.detail)
         self.assertIsNone(self.decider.ladder)
@@ -197,19 +187,45 @@ class LadderTests(unittest.TestCase):
         self.assertIn("-InstallUsbHelper", decisions[-1].message)
         report = self.decider.stall_reports[-1]
         self.assertEqual([(s["step"], "skipped" in s["outcome"]) for s in report["steps"]],
-                         [("wait", False), ("service", True), ("usb", True)])
+                         [("wait", False), ("usb", True)])
         # Timings are still logged for the wait, and the replug is reached in well under the old 5 minutes.
         self.assertLess(report["stallSeconds"], 120)
 
     def test_helper_failure_moves_to_the_next_step_without_waiting_out_the_verification(self):
         policy = self.policy
         steps(self.decider, self.clock, STALLED, policy.stall_probes + self.within(policy.stall_wait) + 1)
-        self.assertEqual(self.decider.ladder["step"], "service")
-        self.decider.ladder_step_result(False, "service 'Apple Mobile Device Service' is not installed")
+        self.assertEqual(self.decider.ladder["step"], "usb")
+        self.decider.ladder_step_result(False, "port cycle refused (error 5)")
         nxt = steps(self.decider, self.clock, STALLED, 1)[0]
-        self.assertEqual(nxt.state, PIPE_STALL_USB)
-        self.assertEqual(nxt.actions, ["restart_usb_device"])
+        self.assertEqual(nxt.state, NEEDS_REPLUG)
+        self.assertEqual(nxt.actions, [])
         self.assertIn("helper failed", self.decider.ladder["steps"][-1]["outcome"])
+
+    def test_a_phone_apples_program_lost_gets_one_restart_and_one_reconnect_and_never_a_loop(self):
+        policy = self.policy
+        steps(self.decider, self.clock, HEALTHY, 1)
+        lost = Observation(device_present=False, on_bus=True, tunnel_alive=True, helper_available=True)
+        early = steps(self.decider, self.clock, lost, self.within(policy.lost_grace + policy.lost_unlock_wait))
+        self.assertEqual(actions(early), [])
+        self.assertEqual(early[-1].needs, "unlock")
+        self.assertIn("Unlock the iPhone", early[-1].message)
+        # The reconnect makes the phone leave the bus for a moment; that earns no second try.
+        later = steps(self.decider, self.clock, lost, 30)
+        later += steps(self.decider, self.clock, Observation(device_present=False, on_bus=False, tunnel_alive=True), 1)
+        later += steps(self.decider, self.clock, lost, 400)
+        self.assertEqual(actions(later), ["restart_apple_usb", "reset_port"])
+        self.assertEqual(later[-1].needs, "replug")
+        # Only a driver that answered again ends the loss.
+        for _ in range(3):
+            steps(self.decider, self.clock, HEALTHY, 1)
+            self.clock.advance(policy.return_settle)
+        self.assertEqual(steps(self.decider, self.clock, HEALTHY, 1)[0].state, READY)
+        self.assertIsNone(self.decider.apple_restarted_at)
+
+    def test_apples_program_that_does_not_run_is_started_without_waiting_for_an_unlock(self):
+        gone = Observation(device_present=False, on_bus=True, apple_down=True, tunnel_alive=True)
+        decisions = steps(self.decider, self.clock, gone, self.within(self.policy.lost_grace) + 2)
+        self.assertEqual(actions(decisions), ["restart_apple_usb"])
 
     def test_a_replug_during_the_replug_message_clears_it(self):
         policy = self.policy
@@ -230,7 +246,7 @@ class LadderTests(unittest.TestCase):
         self.assertEqual(self.decider.ladder["step"], "wait")
         decisions = steps(self.decider, self.clock, busy, self.within(policy.stall_wait * policy.busy_multiplier))
         self.assertEqual(actions(decisions), [])
-        self.assertEqual(steps(self.decider, self.clock, busy, 1)[0].actions, ["restart_apple_service"])
+        self.assertEqual(steps(self.decider, self.clock, busy, 1)[0].actions, ["reset_port"])
 
     def test_dead_runner_with_a_live_pipe_is_a_cheap_runner_restart_never_a_tunnel_action(self):
         # A route probe missed once (a slow phone), then the runner died: lockdown answering through
@@ -373,7 +389,7 @@ class RunnerPlumbingTests(unittest.TestCase):
             runner.proc_alive = lambda name: True
             runner._other_ios = lambda name, pattern: []
             runner.tunnel_entry = lambda: {"address": "fd11::1", "rsdPort": 1, "userspaceTun": True}
-            runner.helper_available = lambda refresh=False: True
+            runner.helper_status = lambda refresh=False: (True, True)
             runner.route_ok = lambda timeout=15: True
             self.assertEqual(runner.observe().pipe, "ok")
             self.assertEqual(probes, [])
@@ -393,22 +409,39 @@ class RunnerPlumbingTests(unittest.TestCase):
             self.assertEqual(runner.last_pipe["ms"], 4001)
 
     def test_helper_steps_go_through_the_helper_and_report_to_the_decider(self):
-        from video_drop import apple_usb, usb_helper
+        from video_drop import usb_helper
 
-        with TemporaryDirectory() as tmp, mock.patch.object(apple_usb, "has_service", lambda: True):
+        with TemporaryDirectory() as tmp:
             runner = self.runner(Path(tmp))
-            runner.decider.ladder = {"step": "service", "since": 0.0, "sent": True, "steps": []}
+            runner.decider.ladder = {"step": "usb", "since": 0.0, "sent": True, "steps": []}
             calls = []
             with mock.patch.object(usb_helper, "request", lambda command, **kw: calls.append(command) or
-                                   {"ok": True, "detail": "started: Running", "ms": 900}):
-                text = runner.apply("restart_apple_service")
-            self.assertEqual(calls, ["restart-apple-service"])
+                                   {"ok": True, "detail": "reconnected hub port 2", "ms": 900}):
+                text = runner.apply("reset_port")
+            self.assertEqual(calls, ["restart-usb-device"])
             self.assertIn("done", text)
             self.assertEqual(runner.decider.ladder["result"], "sent")
             with mock.patch.object(usb_helper, "request", lambda command, **kw: {"ok": False, "detail": "refused"}):
-                runner.apply("restart_usb_device")
+                runner.apply("reset_port")
             self.assertEqual(runner.decider.ladder["result"], "failed")
             self.assertEqual(runner.decider.ladder["result_detail"], "refused")
+
+    def test_apples_program_is_never_restarted_while_it_lists_the_phone(self):
+        from video_drop import apple_usb, usb_helper
+
+        with TemporaryDirectory() as tmp:
+            runner = self.runner(Path(tmp))
+            calls = []
+            with mock.patch.object(apple_usb, "restart", lambda *a, **k: calls.append("store") or "restarted"), \
+                    mock.patch.object(usb_helper, "request", lambda *a, **k: calls.append("service") or {}), \
+                    mock.patch.object(apple_usb, "has_service", lambda: False):
+                for present in (True, None):
+                    runner.device_present = lambda: present
+                    self.assertIn("not restarted", runner.apply("restart_apple_usb"))
+                self.assertEqual(calls, [])
+                runner.device_present = lambda: False
+                runner.apply("restart_apple_usb")
+            self.assertEqual(calls, ["store"])
 
     def test_a_finished_ladder_is_written_to_the_events_log(self):
         with TemporaryDirectory() as tmp:
@@ -417,7 +450,7 @@ class RunnerPlumbingTests(unittest.TestCase):
             runner.viewer_running = lambda: False
             runner.observe = lambda: PIPE_BACK
             runner.start_forwards = lambda: "forwards 1/2"
-            runner.decider.ladder = {"step": "service", "since": runner.decider.clock() - 10, "sent": True, "steps": [
+            runner.decider.ladder = {"step": "usb", "since": runner.decider.clock() - 10, "sent": True, "steps": [
                 {"step": "wait", "seconds": 30.0, "outcome": "did not clear on its own"}]}
             runner.decider.stall_since = runner.decider.clock() - 70
             decision = runner.tick()
@@ -425,10 +458,10 @@ class RunnerPlumbingTests(unittest.TestCase):
             events = [json.loads(line) for line in (state / "link-events.jsonl").read_text().splitlines()]
             ladder = events[-1]["ladder"]
             self.assertTrue(ladder["recovered"])
-            self.assertEqual(ladder["recoveredBy"], "service")
+            self.assertEqual(ladder["recoveredBy"], "usb")
             self.assertIn("start_forwards: forwards 1/2", events[-1]["actions"])
             status = json.loads((state / "link-status.json").read_text())
-            self.assertEqual(status["lastStall"]["recoveredBy"], "service")
+            self.assertEqual(status["lastStall"]["recoveredBy"], "usb")
 
 
 if __name__ == "__main__":

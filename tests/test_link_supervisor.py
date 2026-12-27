@@ -341,7 +341,7 @@ class RunnerOwnershipTests(unittest.TestCase):
             runner.tunnel_entry = lambda: {"udid": "X", "address": "fd11::1", "rsdPort": 1, "userspaceTun": True}
             runner.route_ok = lambda timeout=15: True
             runner.activity_landed = lambda: False
-            runner.helper_available = lambda refresh=False: False
+            runner.helper_status = lambda refresh=False: (False, False)
             runner.viewer_running = lambda: False
             with mock.patch.object(device, "proc_status", lambda name: asked.append(name) or "running"):
                 decision = runner.tick()
