@@ -91,6 +91,7 @@ class FlowRouteTests(unittest.TestCase):
         with mock.patch.object(share, "usb_files_path", return_value=usb_result), \
                 mock.patch.object(share.source_route, "release_route", return_value=mock.Mock(files=cloud)) as route, \
                 mock.patch.object(share, "FilesApp", files_app), mock.patch.object(share, "stage"), \
+                mock.patch.object(share.phone_space, "free_bytes", return_value=None), \
                 mock.patch.object(share, "phone"):
             share.open_source_file({"releaseId": 1, "filename": "day 12.mp4", "sizeBytes": 5},
                                    db=Path("state.sqlite"), clouds=[])

@@ -14,14 +14,15 @@ import os
 import re
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from pathlib import Path
 
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from video_drop import failure_capture, phone_lock, phone_space, taught_taps, turbo, usb_copy  # noqa: E402
+from video_drop import failure_capture, phone_lock, phone_owner, phone_space, repair, taught_taps, turbo, usb_copy  # noqa: E402
+from video_drop.repair import NeedsOwner, PhoneUploadError  # noqa: E402
 from video_drop.phone import capture as phone_capture  # noqa: E402
 from video_drop.phone_ui import (PhoneLayout, filled_radio, first_frame_point, share_app_position, share_rail_labels, share_rail_y,
                                  share_sheet_offset,
@@ -33,7 +34,7 @@ from video_drop.screens.snapshot import Element, Snapshot, elements_from_tree
 from video_drop import ocr
 from video_drop import youtube_nav
 from video_drop.youtube_nav import TRIM_X_POINT, YOU_TAB_ID, YOU_TAB_POINT, home_feed, open_tabs
-from video_drop.phone_focus import FocusError, optional_focus, run_guards, upright
+from video_drop.phone_focus import FocusError, close_control_center, optional_focus, run_guards, upright
 from video_drop.core import Store
 from video_drop.phone_manifest import verify_youtube_manifest, youtube_input
 from video_drop.accounts import load_targets
@@ -41,7 +42,7 @@ from video_drop.phone import device as phone_device
 from video_drop.phone import helpers as phone_helpers
 from video_drop.phone.helpers import VideoSurfaceError
 from video_drop.phone.wda_client import WDAError
-from video_drop.phone_link import busy, clear_upload, note_upload, recover, release_frozen_app, upload_linger
+from video_drop.phone_link import busy, clear_upload, note_upload, recover, release_frozen_app, upload_linger, upload_pending
 from video_drop import setup_check, source_route
 from video_drop.files_app import FilesApp, FilesError
 
@@ -49,16 +50,10 @@ phone = None  # the vendored driver once connect_sidetap() ran; tests inject the
 pixel_source = None  # go-ios screenshot once the driver is connected; tests leave it unset
 
 
-class PhoneUploadError(RuntimeError):
-    def __init__(self, message: str = "", missing: dict | None = None):
-        super().__init__(message)
-        self.missing = missing  # {flow, stage, label, screen}: the control a step could not find
-
-
 def connect_sidetap() -> None:
     """Bind the app's own phone driver (video_drop/phone). The name is historical."""
     global phone, pixel_source
-    phone = phone_helpers
+    phone = phone_owner.Guarded(phone_helpers)
     pixel_source = phone_capture.pixels_png  # go-ios, or WDA's AX-free /screenshot if go-ios's service wedges
     youtube_nav.PIXELS_ONLY = PIXEL_FIRST
 
@@ -76,7 +71,58 @@ def layout(*, refresh: bool = False) -> PhoneLayout:
 
 def recover_link() -> bool:
     """Release a frozen app and wait for WDA; the link supervisor is the last resort."""
-    return recover(release=lambda: release_frozen_app(phone_device.ios_path()))
+    def release() -> None:
+        release_frozen_app(phone_device.ios_path())
+        phone_owner.at_home()
+    return recover(release=release)
+
+
+def wake(driver, app: str) -> None:
+    """Unlock the phone before a run's first touch, waiting out a link that is down right now.
+
+    The Home Screen comes first, over USB: unlock() looks at the screen through the driver, which a
+    video left in front, even paused, has frozen."""
+    phone_owner.expect()
+
+    def work(attempt: repair.Attempt) -> None:
+        repair.quit_apps(())
+        driver.unlock()
+    repair.prepare(work, app=app, start_over=lambda: None, recover=recover_link, stage=stage)
+
+
+def prepare_run(work, *, app: str, bundles: tuple[str, ...], store: Store, release_id: int, platform: str):
+    """Run a platform's preparation through the shared repair loop (video_drop/repair.py).
+
+    A repeat starts with Control Center closed, ``bundles`` and Files quit for real, and the
+    phone unlocked. It never happens once the platform's final tap is recorded in the store."""
+    def tapped() -> bool:
+        return next(d for d in store.release(release_id)["destinations"]
+                    if d["platform"] == platform)["status"] != "pending"
+
+    def ready_to_tap(attempt: repair.Attempt):
+        result = work(attempt)
+        if pixels_only():
+            phone_owner.ensure()  # the last look before the caller records and makes the final tap
+        return result
+
+    # An upload note protects an app from being quit. One with no recent final tap behind it
+    # would only keep an old composer open, so it is dropped.
+    recent = (datetime.now(timezone.utc) - timedelta(hours=6)).isoformat()
+    for bundle in bundles:
+        if upload_pending(bundle) and store.db.execute(
+                "SELECT 1 FROM event WHERE kind='unconfirmed' AND created_at>? LIMIT 1", (recent,)).fetchone() is None:
+            clear_upload(bundle)
+
+    def start_over() -> None:
+        repair.quit_apps((*bundles, FILES_BUNDLE))
+        phone.note_front_app(None)
+        phone.unlock()
+        try:
+            close_control_center(phone)
+        except FocusError:
+            pass
+
+    return repair.prepare(ready_to_tap, app=app, start_over=start_over, recover=recover_link, tapped=tapped, stage=stage)
 
 
 def screen_pixels() -> bytes:
@@ -244,19 +290,43 @@ def stage(name: str) -> None:
         pass
 
 
+# Controls drawn as an icon: OCR has no word to read, so a live run asks for them by id.
+ICON_IDS = {"Back": youtube_nav.DETAILS_BACK_ID}
+# OCR can read the icon or radio circle before a row as one letter ("O No, it's not made for kids").
+ROW_GLYPH = re.compile(r"^\S\s+")
+
+
 def matches(label: str, *, exact: bool = True) -> list[dict]:
     needle = label.casefold()
-    return [
-        row for row in screen()
-        if layout().contains(row)
-        and (row["text"].casefold() == needle if exact else needle in row["text"].casefold())
-    ]
+
+    def reads(text: str) -> bool:
+        text = text.casefold()
+        return needle in (text, ROW_GLYPH.sub("", text)) if exact else needle in text
+
+    found = [row for row in screen() if layout().contains(row) and reads(row["text"])]
+    if not found and pixels_only() and label in ICON_IDS:
+        frame = frame_by_id(ICON_IDS[label])
+        if frame is not None:
+            found = [{"text": label, "x": frame.x, "y": frame.y}]
+    return found
+
+
+def named_control(label: str) -> list[dict]:
+    """The control iOS names ``label``, for a word OCR does not see: a bounded lookup by name."""
+    if not pixels_only():
+        return []
+    frame = frame_by_id(label)
+    return [] if frame is None else [{"text": label, "x": frame.x, "y": frame.y}]
 
 
 def wait(label: str, *, timeout: float = 20, exact: bool = True) -> dict:
-    deadline = time.monotonic() + timeout
+    deadline = time.monotonic() + timeout * repair.patience()
+    reads = 0
     while time.monotonic() < deadline:
         found = matches(label, exact=exact)
+        reads += 1
+        if not found and exact and reads % 3 == 0:
+            found = named_control(label)
         if found:
             taught_taps.LAST_MISSING = None
             return found[0]
@@ -303,13 +373,27 @@ def assert_visible(label: str, *, exact: bool = True) -> None:
 HANDLE = re.compile(r"@[A-Za-z0-9._-]+")
 
 
+def dismiss_offer(rows: list[dict]) -> bool:
+    """Close a promotion YouTube lays over a page ("Not now" beside "Explore"); True when one was up."""
+    found = [row for row in rows if row.get("text") in youtube_nav.DISMISS_WORDS]
+    if len(found) != 1:
+        return False
+    phone.tap(found[0]["x"], found[0]["y"])
+    time.sleep(1.0)
+    return True
+
+
 def accounts_row(timeout: float = 8) -> dict:
     """The You page's "Accounts" control. Read from pixels it carries its arrow ("Accounts v")."""
     deadline = time.monotonic() + timeout
     while True:
-        rows = [row for row in screen() if row.get("text", "").split(" ")[0] == "Accounts"]
-        if len(rows) == 1:
+        shown = screen()
+        rows = [row for row in shown if row.get("text", "").split(" ")[0] == "Accounts"]
+        offers = [row for row in shown if row.get("text") in youtube_nav.DISMISS_WORDS]
+        if len(rows) == 1 and not offers:
             return rows[0]
+        if offers and time.monotonic() < deadline and dismiss_offer(shown):
+            continue
         if time.monotonic() >= deadline:
             shown = [row["text"] for row in screen() if row.get("text")][:14]
             raise PhoneUploadError(f"Expected YouTube's Accounts control on the You page; the screen shows {shown}")
@@ -403,9 +487,9 @@ def open_you_page() -> bool:
     return True
 
 
-def show_you_page() -> dict:
+def show_you_page(*, by_tabs: bool = False) -> dict:
     """The You page in front, proven by its Accounts control; returns that control's row."""
-    if open_you_page():
+    if not by_tabs and open_you_page():
         try:
             return accounts_row(timeout=15)
         except PhoneUploadError:
@@ -415,10 +499,12 @@ def show_you_page() -> dict:
     return accounts_row()
 
 
-def ensure_youtube_channel(expected: str) -> None:
-    """Select a known signed-in channel before sending the file to YouTube."""
+def ensure_youtube_channel(expected: str, *, by_tabs: bool = False) -> None:
+    """Select a known signed-in channel before sending the file to YouTube. ``by_tabs`` skips the
+    deep link: the other way to the same page, for a repeat after the link landed elsewhere."""
     stage("youtube_account")
-    accounts = show_you_page()
+    accounts = show_you_page(by_tabs=by_tabs)
+    repair.composer_closed(YOUTUBE_BUNDLE)  # YouTube shows its own pages: no composer of ours is open
     if youtube_header_account() == expected.casefold():
         return
     phone.tap(accounts["x"], accounts["y"])
@@ -426,7 +512,8 @@ def ensure_youtube_channel(expected: str) -> None:
     # The sheet lists each channel's handle; OCR can add words after it ("@name · 443 subscribers").
     options = [row for row in screen() if row.get("text", "").split(" ")[0].casefold() == expected.casefold()]
     if len(options) != 1:
-        raise PhoneUploadError(f"YouTube account {expected} is missing or ambiguous")
+        raise NeedsOwner(f"YouTube account {expected} is missing or ambiguous in YouTube's account list; "
+                         "sign that channel in on the phone", look_again=True)
     phone.tap(options[0]["x"], options[0]["y"])
     if pixels_only():
         time.sleep(3.0)  # the switch reloads YouTube onto its Home feed; go back to the You page
@@ -508,10 +595,10 @@ def usb_files_path(data: dict, db: Path):
         return usb_copy.put_release_video(source, size, source_route.release_sha256(db, int(data["releaseId"])),
                                           db.parent, free=phone_space.free_bytes)
     except usb_copy.PhoneFull as exc:
-        raise PhoneUploadError(str(exc)) from exc
+        raise NeedsOwner(str(exc)) from exc
     except usb_copy.UsbCopyError as exc:
         if phone_space.says_full(str(exc)):
-            raise PhoneUploadError(phone_space.FULL_MESSAGE) from exc
+            raise NeedsOwner(phone_space.FULL_MESSAGE) from exc
         print(f"[usb_copy] {exc}; using the cloud route", flush=True)
         return None
     except (source_route.SourceRouteError, OSError) as exc:
@@ -536,7 +623,7 @@ def open_source_file(data: dict, *, db: Path | None = None, clouds: list | None 
         # Files downloads the video and the app exports it: both must fit, before every platform.
         problem = phone_space.room_problem(data["sizeBytes"], phone_space.free_bytes())
         if problem and "could not read" not in problem:
-            raise PhoneUploadError(problem + " Nothing was posted")
+            raise NeedsOwner(problem + " Nothing was posted")
         return found
 
     target = usb_files_path(data, db) if usb else None
@@ -548,7 +635,7 @@ def open_source_file(data: dict, *, db: Path | None = None, clouds: list | None 
         FilesApp(phone, stage=stage).open_file(target, data["sizeBytes"])
     except FilesError as exc:
         if phone_space.says_full(str(exc)):
-            raise PhoneUploadError(phone_space.FULL_MESSAGE) from exc
+            raise NeedsOwner(phone_space.FULL_MESSAGE) from exc
         if not over_usb:
             raise PhoneUploadError(str(exc)) from exc
         # Files could not show the USB copy (On My iPhone hidden, or the folder not listed yet):
@@ -568,6 +655,7 @@ def open_source_file(data: dict, *, db: Path | None = None, clouds: list | None 
 
 # The share destinations the flows pick, so the video guard is armed before the tap lands.
 YOUTUBE_BUNDLE = "com.google.ios.youtube"
+FILES_BUNDLE = "com.apple.DocumentsApp"
 SHARE_BUNDLES = {"YouTube": YOUTUBE_BUNDLE, "TikTok": "com.zhiliaoapp.musically",
                  "Threads": "com.burbn.barcelona", "Edits": "com.burbn.basel", "Instagram": "com.burbn.instagram"}
 
@@ -697,22 +785,56 @@ def choose_share_app_by_pixels(name: str, bundle: str | None, expected_bundle: s
     raise PhoneUploadError(f"{name} was not safely visible in the iOS share sheet")
 
 
-def choose_unlabeled_radio(label: str, *, x: int = 35, exact: bool = True) -> None:
-    """Use the accessible row label and verify its non-accessible radio circle."""
+def radio_center(image: Image.Image, x: float, y: float) -> tuple[float, float]:
+    """The middle of the radio circle beside a label at ``y``, in points.
+
+    A row with a second line of text centres its circle on both lines, below the label itself.
+    Without a circle there, the asked place is returned and filled_radio refuses it."""
+    sx, sy = image.width / layout().width, image.height / layout().height
+
+    def level(px: int, py: int) -> float:
+        return sum(image.getpixel((px, py))[:3]) / 3
+
+    left, right = round((x - 16) * sx), round((x + 16) * sx)
+    top, bottom = round((y - 14) * sy), round((y + 22) * sy)
+    if left < 0 or top < 0 or right >= image.width or bottom >= image.height:
+        return x, y
+    background = level(left, round(y * sy))
+    drawn = [(px, py) for py in range(top, bottom + 1) for px in range(left, right + 1)
+             if abs(level(px, py) - background) >= 80]
+    if not drawn:
+        return x, y
+    xs, ys = [p[0] for p in drawn], [p[1] for p in drawn]
+    width, height = (max(xs) - min(xs)) / sx, (max(ys) - min(ys)) / sy
+    if not (16 <= width <= 28 and abs(width - height) <= 2):
+        return x, y
+    return (min(xs) + max(xs)) / 2 / sx, (min(ys) + max(ys)) / 2 / sy
+
+
+def choose_unlabeled_radio(label: str, *, x: int = 35, exact: bool = True, row_id: str = "") -> None:
+    """Use the accessible row label and verify its non-accessible radio circle.
+
+    OCR loses a word as short as "No" beside a filled circle; ``row_id`` finds such a row by id,
+    and wait() asks for any other by its name."""
+    def row_y() -> int:
+        frame = frame_by_id(row_id) if row_id and pixels_only() else None
+        return round(frame.y if frame is not None else wait(label, exact=exact)["y"])
+
     # The row's text does not consistently receive taps; use the circle.
     # Selecting audience can move both rows, so locate the row again after tap.
-    y = round(wait(label, exact=exact)["y"])
+    y = row_y()
     # The circle sits a fixed number of points from the leading edge on every
     # width; scaling it by screen width moved the samples off the ring.
     selected_x = float(x)
     image = Image.open(BytesIO(phone.screenshot())).convert("RGB")
-    if filled_radio(image, layout(), selected_x, y):
+    circle = radio_center(image, selected_x, y)
+    if filled_radio(image, layout(), *circle):
         return
-    phone.tap(selected_x, y)
+    phone.tap(*circle)
     time.sleep(0.45)
-    selected_y = round(wait(label, exact=exact)["y"])
+    selected_y = row_y()
     image = Image.open(BytesIO(phone.screenshot())).convert("RGB")
-    if not filled_radio(image, layout(), selected_x, selected_y):
+    if not filled_radio(image, layout(), *radio_center(image, selected_x, selected_y)):
         raise PhoneUploadError(f"YouTube radio {label!r} did not show selected")
 
 
@@ -720,7 +842,7 @@ def radio_selected(label: str, *, x: int = 35, exact: bool = True) -> bool:
     """Read a radio's state from pixels without tapping it."""
     y = round(wait(label, exact=exact)["y"])
     image = Image.open(BytesIO(phone.screenshot())).convert("RGB")
-    return filled_radio(image, layout(), float(x), y)
+    return filled_radio(image, layout(), *radio_center(image, float(x), y))
 
 
 def confirm_visibility(choice: str) -> None:
@@ -783,9 +905,13 @@ def type_description(description: str) -> None:
     # approved text; the field's own value is then read by an exact lookup. A field that shows
     # other text still stops at once.
     values = [] if pixels_only() else [e.value for e in elements_from_tree(phone.ui_tree()) if e.type == "TextView"]
-    if not values:
+    for _ in range(4):
+        if values:
+            break
         exact = phone.first_value("**/XCUIElementTypeTextView")
         values = [] if exact is None else [exact]
+        if not values:
+            time.sleep(1.0)
     if description not in values:
         raise PhoneUploadError(f"YouTube description does not match the approved text: {values!r}")
 
@@ -795,7 +921,7 @@ def leave_text_editor(expected: str) -> None:
     for _ in range(2):
         try:
             if pixels_only():
-                tap_id("Back")
+                tap("Back", timeout=3)
             else:
                 back = live_element("Back", "Button")
                 phone.tap(back.x, back.y)
@@ -826,6 +952,8 @@ def wait_for_trim_next(timeout: float = 15) -> None:
         if bright / total > 0.6:
             return
         time.sleep(0.5)
+    if exact_next():
+        return  # the button is there by its id; its place or colour changed
     raise PhoneUploadError("YouTube trim Next button did not appear")
 
 
@@ -839,11 +967,18 @@ def trim_state(rows: list[dict]) -> str | None:
         return "editor"
     if any(text.startswith("processing") for text in plain):
         return "processing"
-    # Measured by Windows OCR on iOS 26.7 / YouTube 21.38: "Choose a part of the
-    # video"; "Crop your video" is the accessibility label.
-    if ("choose a part of the video" in plain or "crop your video" in plain) and "next" in plain:
+    trim = trim_words(plain)
+    if trim and "next" in plain:
         return "trim"
+    # A short clip skips the trim screen, and its editor has no "Swipe up to edit" line.
+    if not trim and "add sound" in plain and ("next" in plain or "edit" in plain):
+        return "editor"
     return None
+
+
+def trim_words(plain: set[str]) -> bool:
+    """The trim screen's title: "Choose a part of the video" to OCR, "Crop your video" to accessibility."""
+    return "choose a part of the video" in plain or "crop your video" in plain
 
 
 def exact_next() -> list[dict]:
@@ -868,6 +1003,11 @@ def bottom_next(rows: list[dict]) -> dict:
     if len(found) != 1:
         found = [row for row in rows if " ".join(row["text"].split()).casefold() == "next"
                  and layout().relative_band(row, top=0.75)]
+    for _ in range(3):
+        if found:
+            break
+        time.sleep(1.0)
+        found = exact_next() or [row for row in matches("Next") if layout().relative_band(row, top=0.75)]
     if len(found) != 1:
         raise PhoneUploadError(f"Expected one YouTube Next button, found {len(found)}; nothing was uploaded")
     return found[0]
@@ -910,6 +1050,9 @@ def advance_trim_to_editor() -> None:
         while True:
             rows = screen()
             state = trim_state(rows)
+            if state is None and trim_words({" ".join(r["text"].split()).casefold() for r in rows if r.get("text")}) \
+                    and exact_next():
+                state = "trim"  # OCR read the title and missed the button
             if state in ("editor", "trim") or time.monotonic() >= deadline:
                 break
             time.sleep(0.8)
@@ -940,6 +1083,28 @@ def leave_editor() -> None:
     target = bottom_next(screen())
     phone.tap(target["x"], target["y"])
     wait("Add details", timeout=20)
+
+
+# The thumbnail editor's two round buttons: a check mark on a white disc and an X, both icons
+# with nothing for OCR to read, measured on the 440 x 956 reference phone.
+THUMBNAIL_DONE_ID = "id.metadata.thumbnail_editor.done.button"
+
+
+def save_thumbnail() -> None:
+    """Leave the thumbnail editor with its Done: by id, by its older "Done" text, then by the white
+    disc read from pixels. "Add details" showing proves the tap."""
+    for _ in range(4):
+        if matches("Add details"):
+            return
+        frame = frame_by_id(THUMBNAIL_DONE_ID) if pixels_only() else None
+        if frame is not None:
+            phone.tap(frame.x, frame.y)
+        elif pixels_only() and youtube_nav.thumbnail_editor(screen_pixels(), layout()):
+            phone.tap(*layout().reference_point(*youtube_nav.THUMBNAIL_DONE_POINT))
+        else:
+            tap("Done", timeout=5 if pixels_only() else 20)
+        time.sleep(0.8)
+    assert_visible("Add details")
 
 
 def prepare_youtube(data: dict) -> None:
@@ -978,12 +1143,7 @@ def prepare_youtube(data: dict) -> None:
     else:
         assert_visible("Thumbnail frame selector")
         phone.tap(*first_frame_point(live_element("Thumbnail frame selector", "Slider")))
-    for _ in range(3):
-        if matches("Add details"):
-            break
-        tap("Done")
-        time.sleep(0.4)
-    assert_visible("Add details")
+    save_thumbnail()
 
     if pixels_only():
         tap_id("id.elements.components.metadata_editor.title")
@@ -1019,7 +1179,7 @@ def prepare_youtube(data: dict) -> None:
     # The row is hidden on Add details, so its title showing without that header proves the page.
     open_row("Paid promotion & brands",
              opened=lambda: bool(matches("Paid promotion & brands")) and not matches("Add details"))
-    choose_unlabeled_radio("No", x=28)
+    choose_unlabeled_radio("No", x=28, row_id="paid_product_placement_setting_no")
     tap("Back")
     assert_visible("Add details")
     # Scroll only the details list; the upload button stays fixed below it.
@@ -1088,6 +1248,54 @@ def inspect_native_schedule(data: dict, db: Path) -> dict:
             "message": "Native Schedule controls captured; no upload or schedule was submitted"}
 
 
+def final_button(expected: str) -> dict:
+    """Upload Short, with the approved channel on the same screen. The last check before the tap."""
+    if pixels_only():
+        # Preparation ends on the lower rows of the list; the channel sits near its top.
+        for _ in range(3):
+            if any(HANDLE.search(row.get("text", "")) for row in screen()):
+                break
+            phone.swipe(*layout().reference_point(220, 380), *layout().reference_point(220, 760), 0.5)
+            turbo.pause(1.2)
+        shown = details_handle(screen())
+    else:
+        shown = youtube_identity([row["text"] for row in screen() if row.get("text")])
+    if shown != expected.casefold():
+        raise PhoneUploadError("YouTube channel changed before Upload Short")
+    upload = matches("Upload Short")
+    if len(upload) != 1:
+        raise PhoneUploadError("Upload Short button is missing or ambiguous")
+    return upload[0]
+
+
+def final_tap(driver, x: float, y: float, app: str) -> None:
+    """The one tap that can publish. It is already recorded as unconfirmed and is never repeated."""
+    try:
+        # Looked at just before the tap was recorded; a second look here could only lose the tap.
+        (driver._driver if isinstance(driver, phone_owner.Guarded) else driver).tap(x, y)
+    except Exception as exc:
+        raise PhoneUploadError(f"{app}'s final tap is uncertain; check the account before any retry") from exc
+
+
+def submit_upload(button: dict, data: dict) -> bool:
+    """The one Upload Short tap, already recorded as unconfirmed; never repeated, whatever happens.
+    True when YouTube showed the upload finished."""
+    linger = upload_linger(data.get("sizeBytes", 0))
+    try:
+        # YouTube uploads on its own after this tap; shield the link for that long.
+        with busy("YouTube upload", 30 + linger * 1.5, linger=linger):
+            # Nothing force-quits a frozen YouTube while this upload may still run.
+            note_upload(YOUTUBE_BUNDLE, linger * 3)
+            final_tap(phone, button["x"], button["y"], "YouTube")
+            repair.composer_closed(YOUTUBE_BUNDLE)
+            uploaded = wait_for_upload(data.get("sizeBytes", 0))
+            if uploaded:
+                clear_upload(YOUTUBE_BUNDLE)
+            return uploaded
+    except Exception as exc:
+        raise PhoneUploadError("YouTube final tap is uncertain; check the channel before any retry") from exc
+
+
 @phone_lock.locked("YouTube")
 def run(release: str, db: Path, *, commit: bool = False, resume_share: bool = False,
         inspect_schedule: bool = False) -> dict:
@@ -1116,62 +1324,39 @@ def run(release: str, db: Path, *, commit: bool = False, resume_share: bool = Fa
         if not isinstance(data["tags"], list) or not all(isinstance(tag, str) and tag for tag in data["tags"]):
             raise PhoneUploadError("Invalid YouTube tags")
 
-        # Only preparation is retryable. Once the final tap is possible, keep
-        # the one-shot state in the database and never rebuild the composer.
         connect_sidetap()
-        for attempt in range(3):
-            try:
-                phone.unlock()
-                with busy("YouTube preparation", 900), run_guards(phone, store.phone_checks()), \
-                        turbo.session(db.parent, "youtube", data["expectedAccount"], live=pixels_only()):
-                    if resume_share and attempt == 0:
-                        assert_share_sheet(data, timeout=8)
-                    else:
-                        layout(refresh=True)
-                        ensure_youtube_channel(data["expectedAccount"])
-                        open_source_file(data)
-                    prepare_youtube(data)
-                    if inspect_schedule:
-                        return inspect_native_schedule(data, db)
-                    if not commit:
-                        return {"kind": "ready", "releaseId": data["releaseId"],
-                                "account": data["expectedAccount"]}
-                    # Recheck identity and source revision just before marking
-                    # the attempt. A timeout after the tap is never replayed.
-                    labels = [row["text"] for row in screen() if row.get("text")]
-                    if youtube_identity(labels) != data["expectedAccount"].casefold():
-                        raise PhoneUploadError("YouTube channel changed before Upload Short")
-                    upload = matches("Upload Short")
-                    if len(upload) != 1:
-                        raise PhoneUploadError("Upload Short button is missing or ambiguous")
-                    store.mark_unconfirmed(data["releaseId"], "youtube",
-                                           expected_revision=data["revisionHash"])
-                    # YouTube uploads on its own after this tap; shield the link for that long.
-                    with busy("YouTube upload", 30, linger=upload_linger(data.get("sizeBytes", 0))):
-                        # Nothing force-quits a frozen YouTube while this upload may still run.
-                        note_upload(YOUTUBE_BUNDLE, upload_linger(data.get("sizeBytes", 0)) * 3)
-                        phone.tap(upload[0]["x"], upload[0]["y"])
-                        uploaded = wait_for_upload(data.get("sizeBytes", 0))
-                        if uploaded:
-                            clear_upload(YOUTUBE_BUNDLE)
-                    return {"kind": "unconfirmed", "releaseId": data["releaseId"],
-                            "account": data["expectedAccount"], "uploaded": uploaded,
-                            "message": ("Final tap sent and YouTube showed the upload finished; check the native "
-                                        "receipt before any retry" if uploaded else
-                                        "Final tap sent, but YouTube had not shown 'Uploaded' when the wait ended; "
-                                        "open YouTube so it can finish, and check before any retry")}
-            except WDAError as exc:
-                destination = next(d for d in store.release(data["releaseId"])["destinations"]
-                                   if d["platform"] == "youtube")
-                if destination["status"] == "unconfirmed":
-                    raise PhoneUploadError("YouTube final tap is uncertain; check the channel before any retry") from exc
-                if attempt == 2:
-                    raise PhoneUploadError(f"Phone link failed after 3 preparation attempts: {exc}") from exc
-                stage("recover_phone_link")
-                if not recover_link():
-                    raise PhoneUploadError("The phone link could not be restored; no upload was submitted") from exc
-                time.sleep(1)
-    raise PhoneUploadError("YouTube preparation did not finish")
+        wake(phone, "YouTube")
+
+        def work(attempt: repair.Attempt) -> dict | None:
+            with busy("YouTube preparation", 900):
+                if resume_share and attempt.number == 1:
+                    assert_share_sheet(data, timeout=8)
+                else:
+                    layout(refresh=True)
+                    ensure_youtube_channel(data["expectedAccount"], by_tabs=attempt.failed_in("youtube_account"))
+                    open_source_file(data)
+                repair.composer_opened(YOUTUBE_BUNDLE, data["releaseId"])
+                prepare_youtube(data)
+                if inspect_schedule:
+                    return inspect_native_schedule(data, db)
+                return final_button(data["expectedAccount"]) if commit else None
+
+        with run_guards(phone, store.phone_checks()), \
+                turbo.session(db.parent, "youtube", data["expectedAccount"], live=pixels_only()):
+            upload = prepare_run(work, app="YouTube", bundles=(YOUTUBE_BUNDLE,), store=store,
+                                 release_id=data["releaseId"], platform="youtube")
+            if inspect_schedule:
+                return upload
+            if not commit:
+                return {"kind": "ready", "releaseId": data["releaseId"], "account": data["expectedAccount"]}
+            store.mark_unconfirmed(data["releaseId"], "youtube", expected_revision=data["revisionHash"])
+            uploaded = submit_upload(upload, data)
+            return {"kind": "unconfirmed", "releaseId": data["releaseId"],
+                    "account": data["expectedAccount"], "uploaded": uploaded,
+                    "message": ("Final tap sent and YouTube showed the upload finished; check the native "
+                                "receipt before any retry" if uploaded else
+                                "Final tap sent, but YouTube had not shown 'Uploaded' when the wait ended; "
+                                "open YouTube so it can finish, and check before any retry")}
 
 
 def main() -> int:
