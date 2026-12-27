@@ -37,7 +37,7 @@ def installed_root(tmp: str) -> Path:
     (root / "requests").mkdir()
     (root / "results").mkdir()
     (root / usb_helper.SCRIPT_NAME).write_text("# helper", encoding="utf-8")
-    (root / usb_helper.CONFIG_NAME).write_text(json.dumps({"version": 1, "userSid": "S-1-5-21-1-2-3-1001"}),
+    (root / usb_helper.CONFIG_NAME).write_text(json.dumps({"version": usb_helper.HELPER_VERSION, "userSid": "S-1-5-21-1-2-3-1001"}),
                                                encoding="utf-8")
     return root
 

@@ -30,7 +30,7 @@ param(
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
 
-$HelperVersion = 1
+$HelperVersion = 3
 $TaskPath = '\AutoIphoneUploader\'
 $TaskName = 'UsbRecovery'
 $Root = Join-Path $env:ProgramData 'AutoIphoneUploader\usb-helper'

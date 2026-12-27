@@ -178,7 +178,7 @@ def tunnel_preconditions(exp: dict) -> list[str]:
     if mode == "kernel":
         status, _ms, entries = link_probe.tunnel_daemon_entries()
         if status != "ok":
-            return ["no go-ios tunnel daemon answers on :60105 (start `ios tunnel start` in an ADMIN terminal)"]
+            return ["no go-ios tunnel daemon answers on its local port (start `ios tunnel start` in an ADMIN terminal)"]
         if not any(not e.get("userspaceTun") for e in entries):
             return ["the go-ios daemon lists no kernel tunnel (userspaceTun false); is it the admin one?"]
     if mode == "pmd3":

@@ -44,7 +44,7 @@ from PIL import Image, ImageChops, ImageStat
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from video_drop import phone_lock  # noqa: E402
+from video_drop import phone_lock, turbo  # noqa: E402
 
 from video_drop.core import Store, digest, utc_now  # noqa: E402
 from video_drop.accounts import load_targets, require_target  # noqa: E402
@@ -151,7 +151,8 @@ def cover_match(screenshot: Image.Image, frame: Image.Image, preview: Element, e
 
 def post_button(snapshot: Snapshot, screenshot: Image.Image | None = None) -> Element:
     """The one Post button a finger can reach: on screen and not under the keyboard."""
-    keyboards = [e for e in snapshot.elements if e.type == "Keyboard" and e.height > 0]
+    keyboards = [e for e in snapshot.elements
+                 if (e.type == "Keyboard" or (e.type == "Key" and e.name == "space")) and e.height > 0]
     keyboard_top = min((e.top for e in keyboards), default=snapshot.height)
     found = {(e.left, e.top, e.width, e.height): e for e in snapshot.elements
              if e.type == "Button" and e.label == "Post"
@@ -207,7 +208,10 @@ def composer_ready(snapshot: Snapshot, caption: str, screenshot: Image.Image | N
 
 def live() -> Snapshot:
     layout = share.layout()
-    return Snapshot(layout.width, layout.height, elements_from_tree(phone.ui_tree()),
+    return Snapshot(layout.width, layout.height,
+                    share.still_named((DESCRIPTION, "Edit cover", "Preview", "Post", "Back", "space"),
+                                      0.0, driver=phone) if share.pixels_only()
+                    else elements_from_tree(phone.ui_tree()),
                     app=str(phone.current_app().get("bundleId", "")))
 
 
@@ -262,10 +266,79 @@ def evidence_stem(evidence_dir: Path, release_id: int) -> Path:
     return evidence_dir / f"tiktok-{release_id}-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')}"
 
 
+def profile_account(rows: list[dict], height: float) -> str | None:
+    """The one @handle in the upper half of TikTok's own profile, proven by its "Edit" control."""
+    texts = [row["text"].strip().casefold() for row in rows]
+    if not any(text.startswith("edit") for text in texts):
+        return None
+    handles = {match.group(0).casefold() for row in rows if row["y"] < height / 2
+               for match in [share.HANDLE.search(row["text"])] if match}
+    return handles.pop() if len(handles) == 1 else None
+
+
+def wait_for_profile(timeout: float = 15) -> str:
+    deadline = time.monotonic() + timeout
+    while True:
+        rows = share.pixel_rows()
+        handle = profile_account(rows, share.layout().height)
+        if handle:
+            return handle
+        if time.monotonic() >= deadline:
+            raise share.PhoneUploadError("TikTok's profile shows no single account name; nothing was posted. "
+                                         f"The screen shows {[row['text'] for row in rows][:12]}")
+        time.sleep(1)
+
+
+def open_profile() -> str:
+    """TikTok's own profile, reached and read from pixels: it cold-starts into a playing feed."""
+    phone.close_app(TIKTOK_BUNDLE)
+    try:
+        phone.open_app(TIKTOK_BUNDLE, wait_seconds=3)
+    except VideoSurfaceError:
+        pass
+    phone.note_front_app(TIKTOK_BUNDLE)
+    deadline = time.monotonic() + 20
+    while True:
+        tabs = [row for row in share.pixel_rows()
+                if row["text"].strip().casefold() == "profile" and share.layout().relative_band(row, top=0.85)]
+        if len(tabs) == 1:
+            phone.tap(tabs[0]["x"], tabs[0]["y"])
+            return wait_for_profile()
+        if time.monotonic() >= deadline:
+            raise share.PhoneUploadError("TikTok's Profile tab did not appear; nothing was posted")
+        time.sleep(1)
+
+
+def ensure_tiktok_account(expected: str) -> None:
+    """TikTok posts to whichever account is active, so prove it, and switch when another one is."""
+    share.stage("tiktok_account")
+    expected = "@" + expected.lstrip("@").casefold()
+    if open_profile() == expected:
+        return
+    layout = share.layout()
+    header = [row for row in share.pixel_rows() if row["y"] < 0.12 * layout.height
+              and abs(row["x"] - layout.width / 2) < layout.width / 4]
+    if not header:
+        raise share.PhoneUploadError("TikTok's account switcher was not found; nothing was posted")
+    title = max(header, key=lambda row: row["y"])
+    phone.tap(title["x"], title["y"])
+    time.sleep(2)
+    options = [row for row in share.pixel_rows() if row["y"] > 0.3 * layout.height
+               and row["text"].strip().split(" ")[0].lstrip("@").casefold() == expected[1:]]
+    if len(options) != 1:
+        raise share.PhoneUploadError(f"TikTok's account switcher shows {len(options)} rows for {expected}; "
+                                     "nothing was posted")
+    phone.tap(options[0]["x"], options[0]["y"])
+    time.sleep(4)
+    if (actual := open_profile()) != expected:
+        raise share.PhoneUploadError(f"TikTok shows {actual}, not {expected}; nothing was posted")
+
+
 def open_share_sheet(data: dict) -> None:
     """Retryable part: nothing in TikTok is open yet."""
     phone.unlock()
     share.layout(refresh=True)
+    ensure_tiktok_account(data["account"])
     # A composer left open by an earlier stop could sit under the measured Next point.
     phone.close_app(TIKTOK_BUNDLE)
     share.open_source_file(data)
@@ -320,9 +393,9 @@ def compose(data: dict, frame: Image.Image, evidence_dir: Path) -> dict:
     if field.value not in ("", DESCRIPTION):
         raise share.PhoneUploadError("TikTok's description already has text; nothing was posted")
     phone.tap(field.x, field.y)
-    time.sleep(1.5)
+    turbo.pause(1.5)
     phone.type_text(data["caption"])
-    time.sleep(2)
+    turbo.pause(2)
     composer_ready(live(), data["caption"], screen_image())
     return {**record, "evidence": str(stem.with_name(stem.name + "-cover.png"))}
 
@@ -343,7 +416,8 @@ def run(release_id: int, db: Path, *, commit: bool = False, not_after: datetime 
         global phone
         phone = share.phone
         phone.unlock()
-        with share.busy("TikTok preparation", 900), run_guards(phone, store.phone_checks()):
+        with share.busy("TikTok preparation", 900), run_guards(phone, store.phone_checks()), \
+                turbo.session(db.parent, "tiktok", data["account"], live=share.pixels_only()):
             # Nothing is public before mark_unconfirmed, so preparation can start over after a link hiccup.
             for attempt in range(PREPARE_ATTEMPTS):
                 try:
@@ -351,6 +425,7 @@ def run(release_id: int, db: Path, *, commit: bool = False, not_after: datetime 
                     evidence = compose(data, frame, db.parent / "evidence")
                     break
                 except share.WDAError as exc:
+                    turbo.stumbled()
                     leave_tiktok()
                     if attempt == PREPARE_ATTEMPTS - 1 or not share.recover_link():
                         raise share.PhoneUploadError("The phone link dropped while TikTok was open; nothing was posted") from exc

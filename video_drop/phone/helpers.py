@@ -268,6 +268,11 @@ def elements_by_ids(identifiers) -> list[dict]:
     return [found for identifier in identifiers for found in client().elements_by_id(identifier)]
 
 
+def names_and_labels(class_chain: str) -> list[tuple[str, str]]:
+    """(name, label) of every control an iOS class chain matches; a bounded lookup, not a screen read."""
+    return client().names_and_labels(class_chain)
+
+
 def first_value(class_chain: str) -> str | None:
     """The typed value of the first element an iOS class chain matches, or None when none does.
 

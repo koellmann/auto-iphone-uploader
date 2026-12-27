@@ -99,7 +99,13 @@ def source_frame(release: dict) -> Image.Image:
 # ---- phone ------------------------------------------------------------------------
 
 
-def elements():
+INSTAGRAM_PROFILE = ("user-switch-title-button", "user-detail-header-media-button", "Grid",
+                     "media-thumbnail-cell", "tab-bar-container")
+
+
+def elements(*names: str):
+    if names:
+        return share.still_named(names, driver=phone)
     # A profile can autoplay a video post: wait for a still screen; the driver refuses the read
     # while it plays, and a screen that keeps playing ends the check (VideoSurfaceError).
     return elements_from_tree(share.still_tree(driver=phone))
@@ -169,7 +175,7 @@ def instagram_post(store: Store, release: dict, state: Path, *, posts_before: in
                 "message": "No pre-upload post count was saved for this release; pass --posts-before"}
     frame = source_frame(release)
     open_profile(INSTAGRAM_BUNDLE, INSTAGRAM_PROFILE_TAB)
-    header = elements()
+    header = elements(*INSTAGRAM_PROFILE)
     rc.instagram_profile(header)  # the profile header, or stop before any swipe
     distance = rc.instagram_grid_scroll(header, share.layout())
     if distance:
@@ -177,7 +183,7 @@ def instagram_post(store: Store, release: dict, state: Path, *, posts_before: in
         start = layout.height * 0.8
         phone.swipe(layout.width / 2, start, layout.width / 2, start - distance, 1.0)
         time.sleep(1.5)
-    grid = elements()
+    grid = elements(*INSTAGRAM_PROFILE)
     png, image = screenshot()
     stem = evidence_stem(state, release_id, "instagram")
     stem.with_suffix(".png").write_bytes(png)
@@ -235,6 +241,11 @@ def _threads_switcher() -> list:
 
 
 def _threads_dismiss(sheet) -> None:
+    if any(e.type == "Button" and e.label == "Sheet grabber" for e in sheet):  # tapping it only resizes the sheet
+        layout = share.layout()
+        phone.swipe(layout.width / 2, layout.height * 0.205, layout.width / 2, layout.height * 0.85, 0.25)
+        time.sleep(SHEET_SETTLE)
+        return
     grabber = [e for e in sheet if e.type == "Button" and e.label == "Dismiss"]
     if len(grabber) != 1:
         raise Stop("Threads' account switcher has no Dismiss control")

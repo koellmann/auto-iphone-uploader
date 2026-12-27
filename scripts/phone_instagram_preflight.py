@@ -43,6 +43,17 @@ def connect_sidetap() -> None:
     phone = phone_helpers
 
 
+# Every control this check looks at. Live runs look these up by id, never the whole screen.
+CONTROLS = ("user-switch-title-button", "profile-tab", "story-dismiss-button", "back-button",
+            "share-sheet-share-button", "Cancel", "Continue without saving")
+
+
+def read(timeout: float = 0.0):
+    if share.pixels_only():
+        return share.still_named(CONTROLS, timeout, driver=phone)
+    return elements_from_tree(share.still_tree(timeout, driver=phone) if timeout else phone.ui_tree())
+
+
 def profile_handle(elements) -> str:
     """The active account from the profile header's account-switcher button.
 
@@ -101,13 +112,13 @@ def open_instagram():
         try:
             if phone.current_app().get("bundleId") != INSTAGRAM:
                 raise ValueError("Instagram is not foreground")
-            return elements_from_tree(phone.ui_tree())
+            return read()
         except VideoSurfaceError:
             pass
     for _ in range(2):
         _leave_playing_screen()
         try:
-            return elements_from_tree(share.still_tree(driver=phone))
+            return read(timeout=15)
         except VideoSurfaceError:
             continue
     raise ValueError("Instagram kept playing video after two tries to reach the profile; "
@@ -128,7 +139,7 @@ def discard_composer(elements) -> bool:
         raise ValueError("A reel composer is open without a single Cancel; stop before Edits export")
     phone.tap(cancel[0].x, cancel[0].y)
     time.sleep(1.5)
-    after = elements_from_tree(phone.ui_tree())
+    after = read()
     discard = [e for e in after if e.type == "Button" and e.label == "Continue without saving"]
     if len(discard) != 1:
         raise ValueError("Instagram did not offer to discard the open composer; stop before Edits export")
@@ -144,7 +155,7 @@ def selected_instagram_account() -> str:
     # ("Insights on Edits", "Boost", a back-button and no tab bar): go Back to the grid.
     for _ in range(3):
         if discard_composer(elements):
-            elements = elements_from_tree(phone.ui_tree())
+            elements = open_instagram()  # discarding lands on the feed, which can be playing
             continue
         dismiss = [e for e in elements if e.type == "Button" and e.name == "story-dismiss-button"]
         back = [e for e in elements if e.type == "Button" and e.name == "back-button"]
@@ -157,12 +168,12 @@ def selected_instagram_account() -> str:
             break
         phone.tap(target.x, target.y)
         time.sleep(1.5)
-        elements = elements_from_tree(phone.ui_tree())
+        elements = read()
     profile = [e for e in elements if e.type == "Button" and e.label == "Profile"]
     if len(profile) == 1:
         phone.tap(profile[0].x, profile[0].y)
         time.sleep(1.5)
-        elements = elements_from_tree(phone.ui_tree())
+        elements = read()
     return profile_handle(elements)
 
 
@@ -183,19 +194,29 @@ def ensure_instagram_account(expected: str) -> str:
     actual = selected_instagram_account()
     if actual == expected.casefold():
         return actual
-    elements = elements_from_tree(phone.ui_tree())
+    elements = read()
     header = [e for e in elements if e.type == "Button" and e.name == "user-switch-title-button"]
     if len(header) != 1:
         raise ValueError("Instagram profile header is missing or ambiguous; stop before Edits export")
     phone.tap(header[0].x, header[0].y)
     time.sleep(1.5)
-    row = switcher_row(elements_from_tree(phone.ui_tree()), expected)
-    phone.tap(row.x, row.y)
+    if share.pixels_only():
+        # The row's control name also lists its notifications, so it is found by its text;
+        # the profile header read below proves the account.
+        rows = [r for r in _playing_rows() if r["text"].strip().casefold() == expected.lstrip("@").casefold()
+                and r["y"] > header[0].y + header[0].height]
+        if len(rows) != 1:
+            raise ValueError(f"Instagram account switcher shows {len(rows)} rows for {expected}; "
+                             "sign that account in on the phone first")
+        phone.tap(rows[0]["x"], rows[0]["y"])
+    else:
+        row = switcher_row(read(), expected)
+        phone.tap(row.x, row.y)
     deadline = time.monotonic() + 15
     while True:
         time.sleep(1.5)
         try:
-            actual = profile_handle(elements_from_tree(phone.ui_tree()))
+            actual = profile_handle(read())
         except ValueError:
             actual = ""
         if actual == expected.casefold():

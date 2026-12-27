@@ -44,6 +44,8 @@ $MinSecondsBetweenActions = 30
 $MaxRequestBytes = 1024
 $AppleServiceName = 'Apple Mobile Device Service'
 $AppleServiceImage = 'AppleMobileDeviceService.exe'
+# The Microsoft Store version has no service: this process runs as the signed-in user and holds the iPhone.
+$AppleStoreImage = 'AppleMobileDeviceProcess.exe'
 # Every iPhone enumerates as USB\VID_05AC&PID_12A8\<serial>; its interfaces carry &MI_nn.
 $IphoneInstancePrefix = 'USB\VID_05AC&PID_12A8\'
 
@@ -173,8 +175,39 @@ function Repair-DisabledIphone($steps) {
     return $ok
 }
 
+function Invoke-IphonePortCycle([string]$id, $steps) {
+    # Disconnect and reconnect the one hub port the iPhone is on, as pulling its cable does.
+    # Restarting the device node reloads the Windows drivers only; the phone never notices it.
+    try {
+        $parent = (Get-PnpDeviceProperty -InstanceId $id -KeyName 'DEVPKEY_Device_Parent').Data
+        $port = [uint32](Get-PnpDeviceProperty -InstanceId $id -KeyName 'DEVPKEY_Device_Address').Data
+        if (-not ('AutoIphoneUploader.HubPort' -as [type])) {
+            Add-Type -Namespace AutoIphoneUploader -Name HubPort -MemberDefinition @'
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+public static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+[DllImport("kernel32.dll", SetLastError = true)]
+public static extern bool DeviceIoControl(Microsoft.Win32.SafeHandles.SafeFileHandle device, uint code, uint[] input, int inputSize, uint[] output, int outputSize, out int returned, IntPtr overlapped);
+'@
+        }
+        $path = '\\?\' + ($parent -replace '\\', '#') + '#{f18a0e88-c30c-11d0-8815-00a0c906bed8}'
+        $hub = [AutoIphoneUploader.HubPort]::CreateFileW($path, 0x40000000, 3, [IntPtr]::Zero, 3, 0, [IntPtr]::Zero)
+        if ($hub.IsInvalid) { $steps.Add("could not open the hub (error $([Runtime.InteropServices.Marshal]::GetLastWin32Error()))"); return $false }
+        try {
+            [uint32[]]$in = @($port, 0); [uint32[]]$out = @(0, 0); $got = 0
+            # IOCTL_USB_HUB_CYCLE_PORT
+            $sent = [AutoIphoneUploader.HubPort]::DeviceIoControl($hub, 0x220444, $in, 8, $out, 8, [ref]$got, [IntPtr]::Zero)
+            if (-not $sent) { $steps.Add("port cycle refused (error $([Runtime.InteropServices.Marshal]::GetLastWin32Error()))"); return $false }
+        } finally { $hub.Close() }
+        $steps.Add("reconnected hub port $port")
+        return $true
+    } catch {
+        $steps.Add("port cycle failed: $($_.Exception.Message)")
+        return $false
+    }
+}
+
 function Restart-IphoneUsbDevice {
-    $devices = Get-IphoneNodes
+    $devices = @(Get-IphoneNodes)
     if ($devices.Count -eq 0) { return @{ ok = $false; detail = 'no iPhone USB device node is present' } }
     $steps = New-Object System.Collections.Generic.List[string]
     $allOk = Repair-DisabledIphone $steps
@@ -185,11 +218,17 @@ function Restart-IphoneUsbDevice {
         try { Stop-Service -Name $AppleServiceName -Force -ErrorAction Stop; $steps.Add('service stopped') }
         catch { $steps.Add("service stop failed: $($_.Exception.Message)") }
     }
+    if (-not $service) {
+        # The app starts it again in the user's session; SYSTEM cannot.
+        & "$env:SystemRoot\System32\taskkill.exe" /F /IM $AppleStoreImage 2>&1 | Out-Null
+        $steps.Add('Store version: USB process stopped')
+    }
     try {
         foreach ($device in Get-IphoneNodes) {
             # The instance id comes from Windows' own enumeration above, never from the request.
             $id = $device.InstanceId
             $serial = $id.Substring($IphoneInstancePrefix.Length)
+            if (Invoke-IphonePortCycle $id $steps) { continue }
             $output = & "$env:SystemRoot\System32\pnputil.exe" /restart-device "$id" 2>&1 | Out-String
             $code = $LASTEXITCODE
             if ($code -eq 0) {
@@ -208,12 +247,14 @@ function Restart-IphoneUsbDevice {
             }
         }
     } finally {
-        try {
-            Start-Service -Name $AppleServiceName -ErrorAction Stop
-            $steps.Add('service started')
-        } catch {
-            $allOk = $false
-            $steps.Add("service start failed: $($_.Exception.Message)")
+        if ($service) {
+            try {
+                Start-Service -Name $AppleServiceName -ErrorAction Stop
+                $steps.Add('service started')
+            } catch {
+                $allOk = $false
+                $steps.Add("service start failed: $($_.Exception.Message)")
+            }
         }
     }
     return @{ ok = $allOk; detail = ($steps -join '; ') }

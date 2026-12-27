@@ -9,16 +9,31 @@ from pathlib import Path
 PLATFORMS = ("youtube", "instagram", "facebook", "threads", "tiktok")
 
 
+class Targets(dict):
+    """The default account of each platform, plus every account a release may name in ``allowed``."""
+
+    def __init__(self, allowed: dict[str, list[str]]):
+        super().__init__({platform: names[0] for platform, names in allowed.items()})
+        self.allowed = allowed
+
+
 def load_targets(state_dir: Path) -> dict[str, str]:
+    """Read accounts.json. A platform holds one account or a list; the first fills new drafts."""
     path = state_dir / "accounts.json"
     if not path.exists():
         return {}
     data = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or any(
-        key not in PLATFORMS or not isinstance(value, str) for key, value in data.items()
-    ):
+    if not isinstance(data, dict):
         raise ValueError("Local accounts.json must map platform names to account strings")
-    return {key: value.strip() for key, value in data.items() if value.strip()}
+    allowed = {}
+    for key, value in data.items():
+        names = value if isinstance(value, list) else [value]
+        if key not in PLATFORMS or any(not isinstance(name, str) for name in names):
+            raise ValueError("Local accounts.json must map platform names to account strings")
+        names = [name.strip() for name in names if name.strip()]
+        if names:
+            allowed[key] = names
+    return Targets(allowed)
 
 
 def same_account(saved: str, target: str) -> bool:
@@ -27,9 +42,11 @@ def same_account(saved: str, target: str) -> bool:
 
 
 def require_target(targets: dict[str, str], platform: str, saved_account: str) -> str:
-    target = targets.get(platform, "").strip()
-    if not target:
+    """The configured account the release names; any other account is refused."""
+    default = targets.get(platform, "").strip()
+    if not default:
         raise ValueError(f"Set the {platform} target in local accounts.json before phone preparation")
-    if not same_account(saved_account, target):
-        raise ValueError(f"Saved {platform} account differs from local accounts.json; review the account and confirm again")
-    return target
+    for name in getattr(targets, "allowed", {}).get(platform, [default]):
+        if same_account(saved_account, name):
+            return name
+    raise ValueError(f"Saved {platform} account differs from local accounts.json; review the account and confirm again")

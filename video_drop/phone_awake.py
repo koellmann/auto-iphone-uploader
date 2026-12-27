@@ -131,11 +131,22 @@ def _low_power_switch(phone) -> Element:
     return find_row(phone, LOW_POWER_SWITCH, ("Switch",))
 
 
+def _power_mode_page(phone) -> None:
+    """Battery -> Power Mode. A tap on Battery can miss, so a page without the row starts over once."""
+    for attempt in range(2):
+        settings_root(phone)
+        _open(phone, BATTERY, settle=3.0)
+        try:
+            _open(phone, POWER_MODE, ("Cell",))
+            return
+        except AwakeError:
+            if attempt:
+                raise
+
+
 def set_low_power(phone, on: bool) -> bool:
     """Set Low Power Mode, proven by a second read. True only if this changed it."""
-    settings_root(phone)
-    _open(phone, BATTERY, settle=3.0)
-    _open(phone, POWER_MODE, ("Cell",))
+    _power_mode_page(phone)
     switch = _low_power_switch(phone)
     if (switch.value == "1") == on:
         return False

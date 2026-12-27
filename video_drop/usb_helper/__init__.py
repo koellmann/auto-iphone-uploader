@@ -45,7 +45,7 @@ SCRIPT_NAME = "usb_helper.ps1"
 CONFIG_NAME = "config.json"
 REQUESTS_DIR = "requests"
 RESULTS_DIR = "results"
-HELPER_VERSION = 1
+HELPER_VERSION = 3
 SOURCE_SCRIPT = Path(__file__).resolve().parent / SCRIPT_NAME
 INSTALL_HINT = ("run  powershell -NoProfile -ExecutionPolicy Bypass -File scripts\\install_windows.ps1 -InstallUsbHelper  "
                 "in the app folder and accept the administrator prompt once")

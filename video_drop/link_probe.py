@@ -39,10 +39,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
+from video_drop import TUNNEL_API_PORT
+
 USBMUX = ("127.0.0.1", 27015)
 LOCKDOWN_PORT = 62078
 WDA_PORT = 8100
-TUNNEL_API = "http://127.0.0.1:60105/tunnels"
+TUNNEL_API = f"http://127.0.0.1:{TUNNEL_API_PORT}/tunnels"
 PMD3_API = "http://127.0.0.1:49151/"
 H2_PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 H2_EMPTY_SETTINGS = b"\x00\x00\x00\x04\x00\x00\x00\x00\x00"

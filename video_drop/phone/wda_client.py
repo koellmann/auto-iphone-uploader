@@ -647,6 +647,12 @@ class WDAClient:
                     raise
         return out
 
+    def names_and_labels(self, class_chain: str) -> list[tuple[str, str]]:
+        """(name, label) of every match, for controls whose exact id is not known in advance."""
+        found = self._session_request("POST", "/elements", {"using": "class chain", "value": class_chain}) or []
+        return [tuple(str(self._session_request("GET", f"/element/{_element_id(item)}/attribute/{key}") or "")
+                      for key in ("name", "label")) for item in found]
+
     def element_value(self, element_id: str) -> str:  # noqa: vulture  (called by helpers.py)
         """The field's REAL typed contents, not its placeholder label."""
         value = self._session_request("GET", f"/element/{element_id}/attribute/value")

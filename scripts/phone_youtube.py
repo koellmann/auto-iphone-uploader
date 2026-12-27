@@ -21,7 +21,7 @@ from pathlib import Path
 from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from video_drop import failure_capture, phone_lock, phone_space, taught_taps, usb_copy  # noqa: E402
+from video_drop import failure_capture, phone_lock, phone_space, taught_taps, turbo, usb_copy  # noqa: E402
 from video_drop.phone import capture as phone_capture  # noqa: E402
 from video_drop.phone_ui import (PhoneLayout, filled_radio, first_frame_point, share_app_position, share_rail_labels, share_rail_y,
                                  share_sheet_offset,
@@ -127,6 +127,22 @@ def still_tree(timeout: float = 15.0, *, driver=None) -> dict:
             if time.monotonic() >= deadline:
                 raise
             time.sleep(1.0)
+
+
+def still_named(names: tuple[str, ...], timeout: float = 15.0, *, driver=None) -> tuple[Element, ...]:
+    """The controls with these exact accessibility ids, once the app in front stops playing.
+
+    Live runs look each one up by id, never the whole screen (see PIXEL_FIRST); elsewhere the
+    tree is read as before."""
+    driver = driver or phone
+    if not pixels_only():
+        return elements_from_tree(still_tree(timeout, driver=driver))
+    deadline = time.monotonic() + timeout
+    while not turbo.known_still() and driver.video_in_front():
+        if time.monotonic() >= deadline:
+            raise VideoSurfaceError("the app in front is still playing a video")
+        time.sleep(1.0)
+    return elements_from_tree({"children": driver.elements_by_ids(names)})
 
 
 ARROW_LEAD = re.compile(r"^[<‹]\s+")
@@ -406,7 +422,7 @@ def ensure_youtube_channel(expected: str) -> None:
     if youtube_header_account() == expected.casefold():
         return
     phone.tap(accounts["x"], accounts["y"])
-    time.sleep(1.0)
+    turbo.pause(1.0)
     # The sheet lists each channel's handle; OCR can add words after it ("@name · 443 subscribers").
     options = [row for row in screen() if row.get("text", "").split(" ")[0].casefold() == expected.casefold()]
     if len(options) != 1:
@@ -762,7 +778,7 @@ def type_description(description: str) -> None:
             phone.tap(keys[0].x, keys[0].y)
             time.sleep(0.6)
         phone.type_text(line)
-        time.sleep(1.0)
+        turbo.pause(1.0)
     # After typing, the full tree can leave the text view out while the field shows the exact
     # approved text; the field's own value is then read by an exact lookup. A field that shows
     # other text still stops at once.
@@ -975,7 +991,7 @@ def prepare_youtube(data: dict) -> None:
         tap("id.elements.components.metadata_editor.title")
     phone.type_text(data["title"])
     if pixels_only():
-        time.sleep(1.0)
+        turbo.pause(1.0)
         if not title_shown(data["title"], screen()):
             raise PhoneUploadError(f"YouTube's title field does not show the approved title: {data['title'][:40]!r}")
     else:
@@ -1008,7 +1024,7 @@ def prepare_youtube(data: dict) -> None:
     assert_visible("Add details")
     # Scroll only the details list; the upload button stays fixed below it.
     phone.swipe(*layout().reference_point(220, 760), *layout().reference_point(220, 380), 0.5)
-    time.sleep(1.2)
+    turbo.pause(1.2)
     open_row("AI use, Tags", exact=False, opened=lambda: bool(matches("Attributes")) and bool(matches("Add tags")))
     tap("AI use", exact=False)
     assert_visible("AI use")
@@ -1106,7 +1122,8 @@ def run(release: str, db: Path, *, commit: bool = False, resume_share: bool = Fa
         for attempt in range(3):
             try:
                 phone.unlock()
-                with busy("YouTube preparation", 900), run_guards(phone, store.phone_checks()):
+                with busy("YouTube preparation", 900), run_guards(phone, store.phone_checks()), \
+                        turbo.session(db.parent, "youtube", data["expectedAccount"], live=pixels_only()):
                     if resume_share and attempt == 0:
                         assert_share_sheet(data, timeout=8)
                     else:

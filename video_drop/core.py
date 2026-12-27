@@ -7,7 +7,7 @@ import sqlite3
 from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from .analyze import safe_tag
-from .accounts import PLATFORMS
+from .accounts import PLATFORMS, same_account
 from .timezones import pc_time_zone, zone
 
 DESTINATIONS = PLATFORMS
@@ -342,8 +342,16 @@ class Store:
                 AND platform='instagram' AND kind='unconfirmed' ORDER BY id DESC LIMIT 1""", (release["id"],)).fetchone()
             if row and row[0] is not None:
                 return json.loads(row[0])
-        return [platform for platform in CROSSPOSTED_BY_INSTAGRAM.get(release["delivery_mode"], ())
-                if checks[CROSSPOST_SETTINGS[platform]]]
+        carried = [platform for platform in CROSSPOSTED_BY_INSTAGRAM.get(release["delivery_mode"], ())
+                   if checks[CROSSPOST_SETTINGS[platform]]]
+        # The linked Facebook page belongs to the default Instagram account. Another account shares
+        # only to the Threads profile of the same name, when the release names it.
+        default = self.account_targets.get("instagram", "")
+        if instagram and instagram["account"] and default and not same_account(instagram["account"], default):
+            threads = next((d for d in release["destinations"] if d["platform"] == "threads"), None)
+            same = threads and same_account(threads["account"], instagram["account"])
+            return [platform for platform in carried if platform == "threads" and same]
+        return carried
 
     def current(self) -> dict | None:
         row = self.db.execute("SELECT id FROM release WHERE status='draft' ORDER BY id LIMIT 1").fetchone()

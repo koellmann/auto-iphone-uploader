@@ -56,9 +56,10 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
+from video_drop import TUNNEL_API_PORT
+
 ROOT = Path(__file__).resolve().parent.parent
 WDA_STATUS = "http://127.0.0.1:8100/status"
-TUNNEL_API_PORT = 60105  # go-ios tunnel daemon's local API (GET /tunnels, DELETE /tunnel/{udid})
 # SideTap's viewer, when a human runs it, listens here and heals the link on
 # its own. It keeps its own state folder, so its pid file is invisible to us;
 # the port is the one thing that says it is alive.
@@ -101,6 +102,7 @@ class Observation:
     # phone is off the bus, or the probe could not tell). Only probed while WDA is not answering.
     pipe: str | None = None
     helper_available: bool = False  # the USB recovery helper (usb_helper) is installed on this PC
+    on_bus: bool | None = None  # Windows still has the phone's USB node (only probed while device_present is False)
 
 
 # What a dead runner's last error means for the person holding the phone.
@@ -110,6 +112,8 @@ RUNNER_HINTS = (
     ("lost connection to testmanagerd", "iOS stopped the input driver (video app pressure or a USB reset); restarting it"),
     ("DeviceLocked", "Unlock the phone; the link retries by itself"),
     ("expired", "The input driver's 7-day signature expired: re-sign WebDriverAgent in Sideloadly"),
+    ("could not get pid", "If the phone says Untrusted Developer: Settings > General > VPN & Device Management > "
+                          "your Apple ID > Trust"),
 )
 
 
@@ -123,6 +127,8 @@ def runner_hint(error: str) -> str:
 
 @dataclass(frozen=True)
 class Policy:
+    # Seconds a phone may stay on the bus without Apple's USB program listing it, before each restart of it.
+    lost_waits: tuple[float, ...] = (12.0, 45.0)
     # iOS kills the WDA runner ~39s after a video surface wedges it (10:47:40 ->
     # 10:48:18 and 11:24:32 -> 11:25:11, tunnel healthy both times).
     # The Home press has to land well inside that, so the tick is short, WDA is
@@ -216,6 +222,10 @@ MESSAGES = {
 }
 
 
+LOST_MESSAGE = ("Phone link paused: the phone is plugged in, but Apple's USB program lost it. "
+                "Restarting that program…")
+
+
 class Decider:
     """Turns observations into actions. Holds only counters; never touches the phone."""
 
@@ -223,6 +233,8 @@ class Decider:
         self.policy = policy or Policy()
         self.clock = clock
         self.state = STARTING
+        self.lost_since: float | None = None
+        self.lost_restarts = 0
         self.route_failures = 0
         self.route_dead_since: float | None = None
         self.last_route_ok: bool | None = None
@@ -309,7 +321,22 @@ class Decider:
             if not (self.ladder and self.ladder["step"] == "usb"):
                 self._end_stall()
             self.state = UNPLUGGED
-            return Decision(UNPLUGGED, MESSAGES[UNPLUGGED])
+            if not obs.on_bus:
+                self.lost_since = None
+                return Decision(UNPLUGGED, MESSAGES[UNPLUGGED])
+            if self.lost_since is None:
+                self.lost_since, self.lost_restarts = now, 0
+            if self.lost_restarts >= len(policy.lost_waits):
+                return Decision(UNPLUGGED, "Unlock the phone: iOS holds back USB data after a drop until it is unlocked. "
+                                "If it stays lost, restart the PC: Apple's USB driver is stuck",
+                                detail="Apple's USB program still does not list the phone")
+            if now - self.lost_since < policy.lost_waits[self.lost_restarts]:
+                return Decision(UNPLUGGED, LOST_MESSAGE, detail="Windows has the phone, Apple's USB program does not")
+            self.lost_restarts += 1
+            deeper = self.lost_restarts > 1 and obs.helper_available
+            return Decision(UNPLUGGED, LOST_MESSAGE, ["reset_lost_usb" if deeper else "restart_apple_usb"],
+                            detail="Windows has the phone, Apple's USB program does not")
+        self.lost_since = None
         returned = not self.device_seen
         if returned:
             # The phone just came back. go-ios's daemon re-creates the tunnel on
@@ -454,6 +481,11 @@ class Decider:
         if not obs.runwda_alive:
             hint = runner_hint(obs.runner_error)
             message = f"{MESSAGES[RECOVERING_RUNNER]} {hint}".strip() if hint else MESSAGES[RECOVERING_RUNNER]
+            if "signature expired" in obs.runner_error:
+                # Every launch of an expired driver puts an "is no longer available" alert on the phone.
+                self.state = RECOVERING_RUNNER
+                return Decision(RECOVERING_RUNNER, f"Phone link paused. {hint}", actions,
+                                detail="not started until the driver is re-signed")
             if now >= self.next_runner_start:
                 actions.append("start_runwda")
                 self.state = RECOVERING_RUNNER
@@ -1045,11 +1077,18 @@ class Runner:
     def runner_error(self) -> str:
         for line in reversed(self.device.log_tail("runwda", 30).splitlines()):
             if '"Failed running WDA"' in line:
+                if self.signature_expired():  # iOS only says it got no pid; the profile says why
+                    return "the driver's signature expired"
                 try:
                     return str(json.loads(line).get("error", ""))[:300]
                 except ValueError:
                     return line[-300:]
         return ""
+
+    def signature_expired(self) -> bool:
+        from .setup_check import saved_wda_signature, signing_status
+        status = signing_status(saved_wda_signature())
+        return status is not None and status["state"] == "expired"
 
     def activity_landed(self) -> bool:
         try:
@@ -1078,8 +1117,11 @@ class Runner:
                 pids["tunnel"] = self.device.proc_status("tunnel")
         self.last_pids = pids
         present = self.device_present()
+        on_bus = None
         if present is False:
             wda = "down"
+            from . import apple_usb
+            on_bus = apple_usb.windows_sees_phone(self.config.SIDETAP_UDID)
         # The pipe probe only runs while WDA is silent: an answering WDA already proves the pipe,
         # and a broken link pays at most ~4s here (two 2s probes) before anything else.
         pipe: str | None = "ok" if wda == "up" else None
@@ -1101,7 +1143,7 @@ class Runner:
             if time.monotonic() - self.last_route_probe >= interval:
                 route = self.route_ok()
                 self.last_route_probe = time.monotonic()
-        return Observation(device_present=present, tunnel_alive=tunnel_alive, tunnel_entry=entry is not None,
+        return Observation(device_present=present, on_bus=on_bus, tunnel_alive=tunnel_alive, tunnel_entry=entry is not None,
                            tunnel_listening=listening,
                            route_ok=route, runwda_alive=runwda_alive,
                            forwards_alive=all(pids[name] == "running" for name in self.forward_names),
@@ -1245,6 +1287,16 @@ class Runner:
         verdict = {True: "done", False: "failed", None: "no reply"}[result.get("ok")]
         return f"helper {command}: {verdict} ({result.get('detail', '')}) in {time.monotonic() - started:.1f}s"
 
+    def restart_apple_usb(self) -> str:
+        from . import apple_usb
+        return apple_usb.restart()
+
+    def reset_lost_usb(self) -> str:
+        """Reset the phone's USB node (elevated, through the helper), then Apple's program reads the bus afresh."""
+        from . import apple_usb, usb_helper
+        result = usb_helper.request("restart-usb-device")
+        return f"USB reset {'done' if result.get('ok') else 'failed'} ({result.get('detail', '')}); " + apple_usb.restart(stopped=True)
+
     def restart_apple_service(self) -> str:
         return self._helper_step("restart-apple-service")
 
@@ -1258,6 +1310,7 @@ class Runner:
             "start_runwda": self.start_runwda, "restart_runwda": self.restart_runwda,
             "start_forwards": self.start_forwards, "release_springboard": self.release_springboard,
             "restart_apple_service": self.restart_apple_service, "restart_usb_device": self.restart_usb_device,
+            "restart_apple_usb": self.restart_apple_usb, "reset_lost_usb": self.reset_lost_usb,
         }[action]()
 
     def _viewer_check(self) -> None:
