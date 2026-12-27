@@ -38,6 +38,10 @@ USB cable and posts through the real apps:
   signed-in accounts, the app switches to the right one through Instagram's
   account switcher first.
 - **TikTok**: posted from the TikTok app with your caption.
+- **Uploads from the PC** (optional): sign in to a YouTube or Instagram
+  account once, and its videos go out through the platform's official API,
+  without the iPhone. Made for many videos a day; see
+  [docs/direct-uploads.md](docs/direct-uploads.md).
 
 Each video is either **Post now** (everything immediately, in order: YouTube,
 then Instagram with its crossposts, then TikTok) or **Schedule** (the next

@@ -19,10 +19,17 @@ live owner until this repository passes the migration checks in `MIGRATION.md`.
   `video_drop/link_supervisor.py` starts or stops go-ios processes. Do not copy
   Apple ID, signing material, passcode, sessions, or device state into this
   repo; the driver's state lives in `.state/phone/`, outside Git.
-- All platform uploads, scheduling, and receipt checks happen in the iPhone
-  apps through that driver. Do not use platform websites or browser upload
-  forms as a fallback. The loopback web page is only a local editor and status
-  view.
+- TikTok, Facebook and Threads are posted only in the iPhone apps through that
+  driver. YouTube and Instagram go through the iPhone too, unless the owner
+  signed the account in for uploads from this PC; then `video_drop/direct/`
+  sends the file through the platform's official API (docs/direct-uploads.md).
+  Never use a platform website or a browser upload form. The loopback web page
+  is only a local editor and status view.
+- Both ways share the approval, the one attempt per destination and the
+  receipt. Before a request that can put a video online, `Step.claim()` takes
+  the destination; after a crash or a lost answer, look on the platform before
+  anything is sent again. Sign-ins stay in the encrypted file outside this
+  folder and never reach a log, a note, a receipt or Git.
 - Keep media and local database files outside Git.
 
 ## Working rules

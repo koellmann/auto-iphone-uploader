@@ -4,6 +4,8 @@ The details behind the [README](../README.md). All social-platform uploads,
 schedules, and receipt checks run through the connected iPhone with the
 app's own driver (`video_drop/phone/`, go-ios plus WebDriverAgent). The local
 browser page is only an editor; no platform website is an upload fallback.
+YouTube and Instagram accounts you sign in for it upload from the PC instead,
+through the official APIs: [direct-uploads.md](direct-uploads.md).
 
 ## Setup checklist
 
