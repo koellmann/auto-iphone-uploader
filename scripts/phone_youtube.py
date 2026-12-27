@@ -87,6 +87,7 @@ def wake(driver, app: str) -> None:
     def work(attempt: repair.Attempt) -> None:
         repair.quit_apps(())
         driver.unlock()
+        repair.close_floating_video()
     repair.prepare(work, app=app, start_over=lambda: None, recover=recover_link, stage=stage)
 
 
