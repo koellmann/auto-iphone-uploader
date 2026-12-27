@@ -67,7 +67,7 @@ def begin(state: Path, release: dict, mode: str, platforms: list[str], now: date
 
 
 def settled(state: Path, release_id: int, platform: str) -> None:
-    """The platform has its final tap, or the request is gone: nothing is ever started again."""
+    """The platform has its final tap, or the request is gone or cancelled: nothing is ever started again."""
     with _lock:
         data = _load(state)
         if data.pop(_key(release_id, platform), None) is not None:

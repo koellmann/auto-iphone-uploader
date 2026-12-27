@@ -1770,7 +1770,7 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError, RuntimeError, OSError, json.JSONDecodeError) as exc:
                 self._json(400, {"error": str(exc)})
             return
-        match = re.fullmatch(r"/api/releases/(\d+)/(text|shared-title|shared-copy|authorize|delivery-mode|unconfirmed|receipt|manual-receipt|discard|archive|analyze)", path)
+        match = re.fullmatch(r"/api/releases/(\d+)/(text|shared-title|shared-copy|authorize|delivery-mode|unconfirmed|receipt|manual-receipt|discard|archive|cancel-waiting|analyze)", path)
         try:
             data = self._body()
             with self._store() as store:
@@ -1798,6 +1798,14 @@ class Handler(BaseHTTPRequestHandler):
                         if running.get("status") == "running" and running.get("releaseId") == release_id:
                             raise ValueError("Wait for the phone to finish this video before removing it")
                         result = store.archive(release_id)
+                    elif action == "cancel-waiting":
+                        running = phone_action_status()
+                        if running.get("status") == "running" and running.get("releaseId") == release_id:
+                            raise ValueError("The phone is posting this video right now; wait until it stops")
+                        result = store.release(release_id)
+                        for entry in retry_queue.entries(STATE):
+                            if entry["releaseId"] == release_id:
+                                retry_queue.settled(STATE, release_id, entry["platform"])
                     elif action == "analyze":
                         if store.release(release_id)["status"] != "draft":
                             raise ValueError("Only a draft can be analyzed")
