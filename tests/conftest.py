@@ -193,7 +193,7 @@ def own_state_folder(monkeypatch, tmp_path_factory):
 
 
 @pytest.fixture(autouse=True)
-def no_repair_on_a_real_phone(monkeypatch):
+def no_repair_on_a_real_phone(request, monkeypatch):
     """A flow that fails in a test starts over without quitting apps, healing the link, waiting for
     an idle phone or photographing one that happens to be connected."""
     from scripts import phone_receipts, phone_youtube
@@ -203,9 +203,10 @@ def no_repair_on_a_real_phone(monkeypatch):
     def no_picture():
         raise capture.CaptureError("no phone in a test")
 
-    monkeypatch.setattr(capture, "_go_ios_dead_until", 0.0)
-    monkeypatch.setattr(capture, "_go_ios_screenshot", no_picture)
-    monkeypatch.setattr(capture, "_wda_screenshot", lambda: None)
+    if request.path.name != "test_phone_driver_capture.py":  # it tests these two themselves, on stubs
+        monkeypatch.setattr(capture, "_go_ios_dead_until", 0.0)
+        monkeypatch.setattr(capture, "_go_ios_screenshot", no_picture)
+        monkeypatch.setattr(capture, "_wda_screenshot", lambda: None)
     monkeypatch.setattr(phone_receipts, "release_frozen_app", lambda ios: False)
     monkeypatch.setattr(phone_youtube, "recover_link", lambda: True)
     monkeypatch.setattr(repair, "quit_apps", lambda bundles: None)

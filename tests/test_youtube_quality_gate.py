@@ -47,7 +47,7 @@ class YouTubeQualityGateTests(unittest.TestCase):
 
     def test_reduced_quality_stops_the_upload(self):
         with patch.object(server, "run_phone_inspection", return_value=ready("limited")), \
-                self.assertRaisesRegex(ValueError, "Full quality"):
+                self.assertRaisesRegex(server.repair.NeedsOwner, "Full quality"):
             server.youtube_quality_gate(OFF)
 
     def test_failed_check_stops_the_upload(self):

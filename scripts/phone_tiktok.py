@@ -296,7 +296,7 @@ def wait_for_profile(timeout: float = 15) -> str:
 
 # Ways to TikTok's own profile that never show the feed. TikTok documents none of them: whichever
 # one shows the profile on this phone is remembered and used first from then on.
-PROFILE_URLS = ("snssdk1233://user/profile", "tiktok://user/profile", "https://www.tiktok.com/@{handle}")
+PROFILE_URLS = ("snssdk1233://user/profile", "tiktok://user/profile")
 PROFILE_ROUTE = "tiktok-profile-route.json"
 PROFILE_URL_MISSES = 2
 
@@ -313,18 +313,18 @@ def keep_profile_route(route: dict) -> None:
         (Path(failure_capture.CURRENT["state"]) / PROFILE_ROUTE).write_text(json.dumps(route), encoding="utf-8")
 
 
-def profile_by_url(expected: str) -> str | None:
+def profile_by_url() -> str | None:
     """The active account from the profile a URL opens, or None when no URL leads there.
 
     Only the owner's own profile has the "Edit" control profile_account() asks for, so opening
-    another account's page, a web page or the feed never proves anything."""
+    another account's page or the feed never proves anything."""
     route = profile_route()
     if not share.pixels_only() or not route.get("url") and route.get("misses", 0) >= PROFILE_URL_MISSES:
         return None
     for url in dict.fromkeys(([route["url"]] if route.get("url") else []) + list(PROFILE_URLS)):
         leave_tiktok()
         try:
-            phone.open_url(url.format(handle=expected.lstrip("@")))
+            phone.open_url(url)
         except share.WDAError as exc:
             if repair.cause(exc) == "link" and not share.recover_link():
                 raise
@@ -350,9 +350,9 @@ def tap_profile_tab(tab: dict) -> None:
         share.stage(f"tiktok_profile_tap: {type(exc).__name__}")
 
 
-def open_profile(expected: str = "") -> str:
+def open_profile() -> str:
     """TikTok's own profile, reached and read from pixels: it cold-starts into a playing feed."""
-    if expected and (handle := profile_by_url(expected)):
+    if handle := profile_by_url():
         return handle
     phone.close_app(TIKTOK_BUNDLE)
     try:
@@ -376,7 +376,7 @@ def ensure_tiktok_account(expected: str) -> None:
     """TikTok posts to whichever account is active, so prove it, and switch when another one is."""
     share.stage("tiktok_account")
     expected = "@" + expected.lstrip("@").casefold()
-    if open_profile(expected) == expected:
+    if open_profile() == expected:
         return
     layout = share.layout()
     header = [row for row in share.pixel_rows() if row["y"] < 0.12 * layout.height
@@ -393,7 +393,7 @@ def ensure_tiktok_account(expected: str) -> None:
                                "sign that account in on the phone. Nothing was posted", look_again=True)
     phone.tap(options[0]["x"], options[0]["y"])
     time.sleep(4)
-    if (actual := open_profile(expected)) != expected:
+    if (actual := open_profile()) != expected:
         raise share.PhoneUploadError(f"TikTok shows {actual}, not {expected}; nothing was posted")
 
 
