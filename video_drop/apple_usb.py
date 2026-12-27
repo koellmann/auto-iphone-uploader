@@ -79,6 +79,11 @@ def _pids() -> set[int]:
     return {pid for pid, name in win_process.listing().items() if name == PROCESS.lower()}
 
 
+def running() -> bool:
+    """Does the Store version's USB process run?"""
+    return bool(_pids())
+
+
 def _launch() -> None:
     """The packaged launcher starts the USB process without a window."""
     subprocess.run(["powershell", "-NoProfile", "-Command",

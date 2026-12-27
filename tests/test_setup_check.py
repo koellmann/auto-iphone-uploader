@@ -729,6 +729,16 @@ class AppleServiceTests(unittest.TestCase):
         self.assertEqual(setup_check.apple_service_item(None)["status"], "blocked")
         self.assertFalse(checklist(probes(apple_service=lambda: {"installed": True, "running": False}))["ready"])
 
+    def test_the_microsoft_store_version_has_no_service_and_is_still_installed(self):
+        from video_drop import apple_usb
+        with patch.object(setup_check.os, "name", "nt"), patch.object(apple_usb, "has_service", lambda: False), \
+                patch.object(apple_usb, "store_version", lambda: True):
+            for running, status in ((True, "ok"), (False, "action")):
+                with patch.object(apple_usb, "running", lambda: running):
+                    entry = setup_check.apple_service_item(setup_check.apple_service())
+                self.assertEqual(entry["status"], status)
+                self.assertIn("Apple Devices", entry["detail"])
+
     def test_sc_query_output_is_parsed(self):
         running = ("\nSERVICE_NAME: Apple Mobile Device Service \n        TYPE               : 10  WIN32_OWN_PROCESS  \n"
                    "        STATE              : 4  RUNNING \n")
@@ -781,16 +791,30 @@ class UsbHelperRowTests(unittest.TestCase):
 
 
 class UsbPathRowTests(unittest.TestCase):
-    """Which controller and hubs the phone hangs off: chipset controller or a hub = plain advice, never a block."""
+    """Measured USB drops judge a cable and a port; the controller and the hubs are named, never judged."""
 
-    def test_cpu_controller_without_a_hub_is_ok(self):
+    def test_an_unmeasured_port_is_named_and_not_judged(self):
         entry = row(checklist(probes()), "usbPath")
         self.assertEqual((entry["key"], entry["status"], entry["required"]), ("usbPath", "ok", False))
         self.assertIn("iPhone -> root hub -> AMD CPU USB controller (DEV_149C)", entry["detail"])
-        self.assertIn("no hub", entry["detail"])
+        self.assertIn("counted once the phone link runs", entry["detail"])
         self.assertEqual(entry["controller"], "149C")
 
-    def test_chipset_controller_through_a_via_hub_gets_the_port_advice(self):
+    def test_a_port_that_drops_gets_the_advice_whatever_its_controller(self):
+        drops = {"hours": 24.0, "losses": 10, "short": 7, "lastLoss": ""}
+        result = checklist(probes(usb_drops=lambda: drops))
+        entry = row(result, "usbPath")
+        self.assertEqual(entry["status"], "action")
+        self.assertTrue(result["ready"])  # advice only
+        self.assertIn("vanished from USB 10 times in the last 24 hours", entry["detail"])
+        self.assertIn("AMD CPU USB controller", entry["detail"])
+        self.assertIn("another cable first", entry["fix"])
+
+    def test_the_state_folder_without_a_link_log_measures_nothing(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertIsNone(setup_check.usb_drops(Path(folder)))
+
+    def test_a_chipset_controller_through_a_hub_without_drops_is_ok(self):
         chain = [
             {"instanceId": "USB\\VID_05AC&PID_12A8\\00008140EXAMPLE000000000", "name": "Apple iPhone"},
             {"instanceId": "USB\\VID_2109&PID_0817\\6&2A1B&0&3", "name": "USB 3.0 Hub", "class": "USB"},
@@ -798,27 +822,21 @@ class UsbPathRowTests(unittest.TestCase):
             {"instanceId": "PCI\\VEN_1022&DEV_43D5&SUBSYS_11421B21&REV_01\\4&2C18E2E3&0&000B",
              "name": "AMD USB 3.10 eXtensible Host Controller - 1.10 (Microsoft)"},
         ]
-        result = checklist(probes(usb_path=lambda: {"found": True, "chain": chain}))
-        entry = row(result, "usbPath")
-        self.assertEqual(entry["status"], "action")
-        self.assertTrue(result["ready"])  # advice only
+        drops = {"hours": 24.0, "losses": 0, "short": 0, "lastLoss": ""}
+        entry = row(checklist(probes(usb_path=lambda: {"found": True, "chain": chain}, usb_drops=lambda: drops)), "usbPath")
+        self.assertEqual(entry["status"], "ok")
+        self.assertIn("No USB drops in the last 24 hours", entry["detail"])
         self.assertIn("iPhone -> VIA hub (VID_2109) -> root hub -> AMD 500-series chipset USB controller (DEV_43D5)",
                       entry["detail"])
-        self.assertIn("known to drop busy USB devices", entry["detail"])
-        self.assertIn("1 hub", entry["detail"])
-        self.assertIn("rear port on the PC", entry["fix"])
-        self.assertIn("no hub", entry["fix"])
-        self.assertIn("CPU", entry["more"])
         self.assertTrue(entry["gives"])
         self.assertEqual((entry["controller"], entry["hubs"]), ("43D5", 1))
 
-    def test_unknown_controller_without_a_hub_is_ok_but_says_so(self):
+    def test_an_unknown_controller_is_named_by_windows(self):
         chain = [{"instanceId": "USB\\VID_05AC&PID_12A8\\X"}, {"instanceId": "USB\\ROOT_HUB30\\5&1&0&0"},
                  {"instanceId": "PCI\\VEN_1B21&DEV_2142\\4&1&0&0", "name": "ASMedia USB 3.1 eXtensible Host Controller"}]
         entry = row(checklist(probes(usb_path=lambda: {"found": True, "chain": chain})), "usbPath")
         self.assertEqual(entry["status"], "ok")
         self.assertIn("ASMedia USB 3.1 eXtensible Host Controller (DEV_2142)", entry["detail"])
-        self.assertIn("not in the known list", entry["detail"])
 
     def test_waits_for_the_phone_and_never_reads_the_path_without_it(self):
         def never():
