@@ -371,6 +371,7 @@ class RunnerPlumbingTests(unittest.TestCase):
             runner.pipe_state = lambda: probes.append(1) or "ok"
             runner.device_present = lambda: True
             runner.proc_alive = lambda name: True
+            runner._other_ios = lambda name, pattern: []
             runner.tunnel_entry = lambda: {"address": "fd11::1", "rsdPort": 1, "userspaceTun": True}
             runner.helper_available = lambda refresh=False: True
             runner.route_ok = lambda timeout=15: True
