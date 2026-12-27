@@ -97,8 +97,9 @@ never does, and how to check the code you run is the code published here.
   scheduled task (`\AutoIphoneUploader\UsbRecovery`, no trigger) that runs as
   SYSTEM a script copied to `%ProgramData%\AutoIphoneUploader\usb-helper\`,
   a folder only SYSTEM and Administrators can write. It can do exactly two
-  things: restart Apple Mobile Device Service, and restart the iPhone's own
-  USB device node (`USB\VID_05AC&PID_12A8`). It takes no parameters and runs
+  things: restart Apple Mobile Device Service, and reconnect the USB port the
+  iPhone (`USB\VID_05AC&PID_12A8`) is on. Both first enable an iPhone that is
+  disabled in Windows; neither ever disables one. It takes no parameters and runs
   no command built from a request; it only acts on a request file owned by
   the account that installed it, less than 120 s old, at most once every
   30 s, and logs every accepted or refused request. The app itself never runs

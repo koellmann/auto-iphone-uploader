@@ -146,6 +146,9 @@ def summary(mode: str, steps: list[dict]) -> str:
     parts = []
     sent = [name(s["platform"]) for s in steps if s["state"] == "unconfirmed"]
     done = [name(s["platform"]) for s in steps if s["state"] in {"posted", "scheduled"}]
+    waiting = [s for s in steps if s["state"] == "queued" and s.get("via") is None]
+    for step in waiting:
+        parts.append(f"{name(step['platform'])}: {step['message']}")
     if done:
         parts.append(f"{_join(done)} {'scheduled' if mode == 'schedule' else 'posted'} with a receipt.")
     if sent:
@@ -183,7 +186,8 @@ def progress(release: dict, action: dict | None = None) -> list[dict]:
     """The per-app list the page shows: the plan, live run steps, and the TikTok slot state.
 
     ``action`` is the phone-action status; its steps count only for this release.
-    ``release["slotPosts"]`` (server.with_slot_posts) carries the app-posted slot states.
+    ``release["slotPosts"]`` (server.with_slot_posts) carries the app-posted slot states,
+    ``release["retries"]`` what is tried again later and ``release["proof"]`` who saw the post.
     """
     mode = release["delivery_mode"] if release["delivery_mode"] in MODES else "schedule"
     rows = [{key: value for key, value in r.items() if key != "run"} for r in plan(release, mode)]
@@ -191,6 +195,7 @@ def progress(release: dict, action: dict | None = None) -> list[dict]:
     if action and action.get("releaseId") == release["id"] and action.get("steps"):
         live = {step["platform"]: step for step in action["steps"]}
     status = {d["platform"]: d["status"] for d in release["destinations"]}
+    running = bool(live) and action.get("status") == "running"
     for r in rows:
         pending = status[r["platform"]] == "pending"
         step = live.get(r["platform"])
@@ -202,4 +207,8 @@ def progress(release: dict, action: dict | None = None) -> list[dict]:
             slot_row(r, release["slotPosts"][r["platform"]])
         if r["state"] == "queued" and not live and not r.get("direct"):
             r["state"] = "ready"  # nothing is queued until the button is pressed
+        if pending and not running and (retry := release.get("retries", {}).get(r["platform"])):
+            r["state"], r["note"] = retry["state"], retry["note"]
+        if r["state"] in {"posted", "scheduled"} and r["platform"] in release.get("proof", {}):
+            r["note"] = release["proof"][r["platform"]]
     return rows

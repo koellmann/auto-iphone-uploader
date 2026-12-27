@@ -75,19 +75,25 @@ link at once (SideTap's viewer has its own healer too).
 
 `video_drop/link_supervisor.py` is one detached process (started by the server,
 or by `python -m video_drop.link_supervisor`) that owns tunnel, runner and
-forwards. Every 5 s it probes WDA `/status` first (answers / accepts-but-silent /
-refused), then the runner, forward and daemon processes, the phone on USB (`ios
-list`), the `tunnel ls` entry, whether any other process landed an action, and
-whether a script declared the phone busy; the slow route probe (`ios image
-list`) runs only every 60 s when ready, every 15 s when down, and never while a
-wedge is being judged. Then:
+forwards. It looks every 5 s while the link is ready and every second while it
+comes back, and asks Apple's USB program once a second whether the phone's
+connection number changed. A look starts no other program: it asks WDA
+`/status` first (answers / accepts-but-silent / refused), then Apple's program
+over its own socket, go-ios's tunnel list over its API, and Windows for the
+processes. `ios tunnel ls` and `tasklist` used to run instead; on a loaded PC
+their start alone took longer than their limit. Then:
 
 | Situation | Action |
 | --- | --- |
+| Phone gone and back between two looks | Apple's connection number changed. The port forwards still point at the old connection, so they are renewed at once, then the runner. Without this the first runner waited 90 s behind the old forward. |
+| Tunnel entry missing while the driver answers | Nothing: the runner lives on that tunnel, so the answer proves it. Restarting the daemon here killed a working link nine times. |
+| Windows has the phone, Apple's USB program does not list it | Ask for the unlock and wait 2 minutes (iOS holds USB data back until the phone is unlocked). Then restart Apple's program **once**, 45 s later reconnect the USB port **once** through the helper, then ask for a replug. Only a driver that answers again earns another try. If Apple's program does not run at all, it is started after 12 s. |
+| The iPhone is disabled in Windows | The helper switches it on again, up to 3 times; then the message names the steps in Device Manager. |
+| iOS holds the new runner back (its log stops at "authorized") | State the reason: unlock the iPhone. A driver that iOS refuses to launch is tried every 5 minutes instead of every minute, because each try puts an alert on the phone. |
 | Phone off the bus | Wait. The go-ios daemon re-creates the tunnel by itself when the phone returns (seen in `tunnel-kernel.err`: "stopping tunnel" → "start tunnel" a second after every re-enumeration). Nothing is killed. |
 | Tunnel listed, runner dead / forwards dead | Restart only the runner / forwards, with backoff (3, 10, 30, 60 s) — but never while the route is not answering (a runner cannot reach testmanagerd without it). A silent forward with no runner behind it counts as dead, not wedged. |
 | WDA accepts but never answers, no other process landing actions | After 2 consecutive silent probes (~10 s), press Home. **iOS kills the runner ~39 s after a wedge** (10:47:40→10:48:18 and 11:24:32→11:25:11 on 2026-09-30, tunnel healthy both times), so this is the one threshold a busy window never stretches. Never restart. A wedge that survives two Home presses 45 s apart restarts the runner only. |
-| WDA silent **and** lockdown silent while usbmuxd still lists the phone (3 consecutive raw probes, `video_drop/pipe_stall.py`) | A **pipe stall**. No Home press (`ios launch` would only hang). The recovery ladder: wait 30 s; restart Apple Mobile Device Service; restart the iPhone's USB device node; each step verified by lockdown answering again and logged with its seconds (`ladder` in `link-events.jsonl`, `lastStall` in `link-status.json`); only then `needs-replug`. The two privileged steps go through the USB recovery helper (`docs/usb-recovery-helper.md`); without it the ladder says so and asks for the replug. States `pipe-stall`, `pipe-stall-service`, `pipe-stall-usb`. |
+| WDA silent **and** lockdown silent while usbmuxd still lists the phone (3 consecutive raw probes, `video_drop/pipe_stall.py`) | A **pipe stall**. No Home press (`ios launch` would only hang). The recovery ladder: ask for the unlock and wait 30 s; reconnect the iPhone's USB port once through the USB recovery helper (`docs/usb-recovery-helper.md`); verified by lockdown answering again and logged with its seconds (`ladder` in `link-events.jsonl`, `lastStall` in `link-status.json`); then `needs-replug`. Apple's program is never restarted here, because it still lists the phone. States `pipe-stall`, `pipe-stall-usb`. |
 | Runner dead, lockdown answering | A cheap runner restart in seconds (the pipe probe's `ok` lifts the route hold). Never a tunnel action, never a replug. |
 | Route dead for 3 consecutive probes with the phone on the bus, lockdown not yet judged | Leave the daemon alone for **5 minutes** (15 while busy): every such death so far followed a heavy transcode and a fresh daemon could not negotiate either. Then restart the daemon **once**. If the new one cannot route either: state `needs-replug`, "Unplug and replug the phone" — and keep probing, because a route that answers again clears it. |
 | SideTap's viewer is running | Stand by: probe and log, take no action, say why. Its `_heal_loop` is a second healer (`admin._UP_LOCK` is in-process only), and at 11:28:13 a concurrent `up` replaced a healthy tunnel with one that never connected. |
@@ -96,7 +102,12 @@ wedge is being judged. Then:
 
 The runner's last error is turned into a plain hint ("Unlock the phone and
 allow UI automation…", "re-sign WebDriverAgent…"). Status: `.state/link-status.json`
-(shown in the app's Phone panel via `/api/link`); every decision:
+(shown in the app's Phone panel via `/api/link`). Its `needs` field names what
+only a person can do (`plug-in`, `unlock`, `trust`, `sign`, `replug`, `enable`;
+empty while the link recovers by itself), `driverStarts` goes up when the driver
+was started again (the app a flow had open is then no longer in front), and
+`warnings` says in words when the port drops the phone, the battery drains
+while plugged in, or the signing ends soon. Every decision:
 `.state/link-events.jsonl`; the go-ios logs (`.state/phone/*.log`) are copied to
 `.state/link-logs/` before each restart (20 kept per process).
 
@@ -142,26 +153,45 @@ detached, so a server restart or a script exit never takes the link down.
 Close SideTap's viewer first; the supervisor stands by while it runs.
 
 Scripts: call `video_drop.phone_link.wait_ready(timeout)` before the first
-phone action and check `["state"] == "ready"`; on a `WDAError`, call
+phone action and check `["state"] == "ready"`; otherwise `["needs"]` and
+`["message"]` name the reason. It starts a supervisor that is not running and
+returns at once when the signing ended. On a `WDAError`, call
 `phone_link.recover(...)` (it presses Home, waits, then asks the supervisor via
 `.state/link-request` and waits again — it never runs `up()` while a supervisor
-is alive). Wrap long phone work in `phone_link.busy(reason, seconds, linger=...)`.
+is alive; a false answer carries the same `needs` and `message`). Wrap long phone work in `phone_link.busy(reason, seconds, linger=...)`.
 Never call `phone-harness up` from a script.
+
+A driver request has its own limit (6 s for the cheap reads, 15 s for element
+and tree reads, 30 s for gestures, the typing time on top for a long text).
+WDA serves one request at a time and cannot drop one, so after an unanswered
+request the next one first asks `/status` for 3 s and is refused **unsent**
+while the driver still hangs: an action can not queue up and land later on
+another screen. Screenshots go to go-ios at once in that time.
 
 ## The pipe stall: automated recovery, replug last
 
 When everything that crosses the USB data pipe dies while the phone stays on
 the bus (case 2 above, measured 2026-09-30
 — lockdown included, so not a WDA wedge), the supervisor no longer waits five
-minutes and asks for a replug. It names the stall with three raw probes and
-walks a recovery ladder — wait, restart Apple Mobile Device Service, restart
-the iPhone's USB device node — verifying each step by lockdown answering, and
-shows the replug message only when all of it failed. The two privileged steps
-run through a small on-demand SYSTEM task the installer registers once with
-UAC consent (`scripts\install_windows.ps1 -InstallUsbHelper`). Design,
-protocol and threat model: `docs/usb-recovery-helper.md`. The ladder's log is
-also the measurement the root-cause analysis asked for: which step brings a
-real stall back, and after how long.
+minutes and asks for a replug. It names the stall with three raw probes, asks
+for the unlock, reconnects the iPhone's USB port once through a small on-demand
+SYSTEM task (`scripts\install_windows.ps1 -InstallUsbHelper`), and then shows
+the replug message. Design, protocol and threat model:
+`docs/usb-recovery-helper.md`.
+
+Restarting Apple's USB program is not a cure for a phone it still lists: all
+six such restarts in the log made the phone disappear within seconds, for 2
+minutes to 8 hours. For a phone it no longer lists, none of the eight
+restarts and six resets of one evening brought it back within a minute.
+
+## Judging the cable and the port
+
+The supervisor's log is the measurement: `link_probe.port_report` counts how
+often the iPhone vanished in the last 24 hours, and the setup row **iPhone
+cable and port** shows it. The controller's name proves nothing: the same
+phone dropped on the chipset controller and, with USB power saving off, on the
+CPU controller behind a hub. WiFi is no way around the cable: go-ios 1.3.2
+skips devices that Apple's program lists over the network.
 
 Prevention on the scripts' side: `phone_link.video_in_front()` (two go-ios
 frames; a moving main region means "no WDA tree reads here") and

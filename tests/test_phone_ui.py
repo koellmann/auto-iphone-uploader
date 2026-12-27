@@ -88,7 +88,7 @@ class PhoneUiTests(unittest.TestCase):
         self.assertIsNone(exit_target(["165K", "Save", "Sha e", "@POVintheCity", "Subscribe"]))
         self.assertEqual(exit_target(["Exit trim", "Next"]), "Exit trim")
         self.assertIsNone(exit_target(["Home", "You", "Create"]))
-        with self.assertRaisesRegex(ValueError, "not on an observed"):
+        with self.assertRaisesRegex(ValueError, "does not know"):
             exit_target(["Upload Short"])
 
     def test_youtube_closes_a_launch_offer_by_its_corner_x(self):

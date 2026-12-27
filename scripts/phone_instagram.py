@@ -41,7 +41,7 @@ from PIL import Image, ImageChops, ImageStat
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from video_drop import phone_lock  # noqa: E402
+from video_drop import phone_lock, phone_owner, repair  # noqa: E402
 from video_drop import turbo  # noqa: E402
 from video_drop import ocr  # noqa: E402
 from video_drop.phone.helpers import VideoSurfaceError  # noqa: E402
@@ -243,6 +243,7 @@ def edits_export(data: dict) -> None:
             target = ocr_share_target()
             if target is not None:
                 share.stage("edits_exported")
+                phone.note_front_app(INSTAGRAM_BUNDLE)
                 phone.tap(target["x"], target["y"])
                 time.sleep(6)
                 return
@@ -256,6 +257,7 @@ def edits_export(data: dict) -> None:
             raise Stop("Edits export did not finish; nothing was posted")
     share.stage("edits_exported")
     target = by_name(items, "bsl_export_share_instagram_button", "Button")
+    phone.note_front_app(INSTAGRAM_BUNDLE)
     phone.tap(target.x, target.y)
     time.sleep(6)
 
@@ -420,7 +422,7 @@ def set_crossposts(carried: list[str], *, story: bool = False) -> dict:
         if shares_on(service) != wanted:
             raise Stop(f"The {service} crosspost did not turn {'on' if wanted else 'off'}; nothing was posted")
     if (now := story_on()) is None and story:
-        raise Stop("Instagram does not offer Your story for this reel; nothing was posted")
+        raise share.NeedsOwner("Instagram does not offer Your story for this reel; nothing was posted")
     if now is not None and now != story:
         row = [r for r in share.pixel_rows() if "your stor" in r["text"].casefold()]
         if len(row) != 1:
@@ -596,7 +598,7 @@ def schedule_date(sheet: dict, moment: datetime, now: datetime) -> dict:
     items = open_row(sheet, "date", calendar_open, "its calendar (the Date row tap did not land)")
     today = ns.phone_today((e.label for e in items), int(ns.shown_month(items).split()[-1]))
     if today is not None and today != now.astimezone(moment.tzinfo).date():
-        raise Stop("The iPhone's date differs from the app's time zone; set both to the same zone. "
+        raise share.NeedsOwner("The iPhone's date differs from the app's time zone; set both to the same zone. "
                    "Nothing was posted")
     try:
         items = ns.pick_day(elements, tap_point, moment.date(), pause=time.sleep)
@@ -707,35 +709,38 @@ def composer_ready_live(caption: str, count: int) -> Element:
 
 
 def leave_to_home() -> None:
+    if phone_owner.taken():
+        return
     try:
         from video_drop.phone import device
         release_frozen_app(device.ios_path())
+        phone_owner.at_home()
     except Exception:
         pass
 
 
-def schedule_and_submit(store: Store, data: dict, cover: dict, *, commit: bool, clock) -> dict:
-    """Schedule mode after the caption: slot, Facebook on / Threads off, then one Schedule tap."""
-    release_id, moment = data["releaseId"], data["moment"]
+def schedule_composer(data: dict, cover: dict, *, commit: bool, clock) -> tuple[dict, Element | None]:
+    """Schedule mode after the caption: slot, Facebook on / Threads off, and the verified Schedule button."""
+    moment = data["moment"]
     shown = schedule_reel(moment, clock())
     crossposts = crossposts_on(SCHEDULE_CROSSPOSTS, off={"threads": "Threads"})
     post = composer_ready(data["caption"], profiles="1 profile", button="Schedule")
-    result = {"platform": "instagram", "releaseId": release_id, "cover": cover, "crossposts": crossposts,
+    result = {"platform": "instagram", "releaseId": data["releaseId"], "cover": cover, "crossposts": crossposts,
               "slot": moment.isoformat(), "shown": shown}
-    if not commit:
-        return {"kind": "ready", **result}
+    return result, post if commit else None
+
+
+def submit_schedule(store: Store, data: dict, result: dict, post: Element, *, clock) -> dict:
+    release_id, moment, shown = data["releaseId"], data["moment"], result["shown"]
     if moment - ns.MIN_LEAD <= clock().astimezone(moment.tzinfo):
-        raise Stop("The slot is now too close to schedule; reserve a later one. Nothing was posted")
+        raise share.NeedsOwner("The slot is now too close to schedule; reserve a later one. Nothing was posted")
     # Record uncertainty before the one final tap. Core claims Facebook with Instagram in Schedule.
     store.mark_unconfirmed(release_id, "instagram", expected_revision=data["revisionHash"])
     facebook = next(d for d in store.release(release_id)["destinations"] if d["platform"] == "facebook")
     if facebook["status"] != "unconfirmed":
         raise Stop("Facebook was not claimed with Instagram's scheduled upload; Schedule was NOT tapped, but "
                    "Instagram is marked unconfirmed. Clear it after checking the account")
-    with share.busy("Instagram upload", 30, linger=share.upload_linger(data["sizeBytes"])):
-        phone.tap(post.x, post.y)
-        time.sleep(20)  # the upload still runs before the reel waits for its slot
-        leave_to_home()  # its feed autoplays video; read nothing there
+    share_once(data, post)
     # TODO(receipt): open Profile > Scheduled content, read its rows and screenshot, and pass them to
     # store.record_observed_schedule (instagram_schedule.verified_scheduled_reel checks caption, time
     # and first-frame cover). That screen is not recorded yet, so the result stays unconfirmed.
@@ -758,61 +763,83 @@ def run(release_id: int, db: Path, *, commit: bool = False, story: bool = False,
         global phone
         phone = share.phone
         preflight.phone = phone
-        phone.unlock()
-        with share.busy("Instagram via Edits", 1800), run_guards(phone, store.phone_checks()), \
+        share.wake(phone, "Instagram")
+        with run_guards(phone, store.phone_checks()), \
                 turbo.session(db.parent, "instagram", data["account"], live=share.pixels_only()):
-            try:
-                preflight.ensure_instagram_account(data["account"])
-            except ValueError as exc:
-                raise Stop(f"{exc}. Nothing was posted") from exc
-            # The profile is the last screen showing the post count before the upload; the
-            # receipt later requires exactly one more post plus the first-frame tile.
-            try:
-                receipts.save_baseline(db.parent, release_id, "instagram", receipts.instagram_profile(
-                    elements("user-switch-title-button", "user-detail-header-media-button")))
-            except Exception as exc:  # the receipt then fails closed; posting is not blocked
-                share.stage(f"instagram_baseline_unread: {type(exc).__name__}")
-            if commit and store.phone_checks()["removeAfterPost"]:
-                # The project this upload creates in Edits is the one cleanup may trash later.
-                try:
-                    from scripts import phone_cleanup
-                    phone_cleanup.note_projects(db.parent, release_id)
-                except Exception as exc:  # cleanup then skips this release; posting is not blocked
-                    share.stage(f"edits_projects_unread: {type(exc).__name__}")
-            leave_to_home()
-            share.layout(refresh=True)
-            share.open_source_file(data)
-            share.choose_share_app("Edits", expected_bundle=EDITS_BUNDLE)
-            edits_export(data)
-            cover = prove_cover(data, db.parent / "evidence")
-            type_caption(data["caption"])
+            result, post = share.prepare_run(
+                lambda attempt: compose(store, data, db, commit=commit, story=story, clock=clock),
+                app="Instagram", bundles=(INSTAGRAM_BUNDLE, EDITS_BUNDLE), store=store,
+                release_id=release_id, platform="instagram")
+            if post is None:
+                return {"kind": "ready", **result}
             if data["mode"] == "schedule":
-                return schedule_and_submit(store, data, cover, commit=commit, clock=clock)
-            if share.pixels_only():
-                crossposts = set_crossposts(data["crossposts"], story=story)
-                share.stage(f"instagram_highest_quality_{highest_quality().replace(' ', '_')}")
-            else:
-                crossposts = crossposts_on({p: CROSSPOSTS[p] for p in data["crossposts"]},
-                                           {p: s for p, s in CROSSPOSTS.items() if p not in data["crossposts"]},
-                                           turn_off=True)
-                not_scheduled()
-            count = len(data["crossposts"])
-            post = composer_ready(data["caption"], profiles=f"{count} profile{'s' if count != 1 else ''}" if count else "")
-            if not commit:
-                # A dry run leaves no composer behind: a later run would reopen on it.
-                preflight.discard_composer(elements(SHARE_ID, "Cancel"))
-                return {"kind": "ready", "platform": "instagram", "releaseId": release_id, "cover": cover,
-                        "crossposts": crossposts}
+                return submit_schedule(store, data, result, post, clock=clock)
             # Record uncertainty before the one final tap: a timeout after it can mean a live post.
             # In Post now, core claims Facebook and Threads with Instagram in one transaction.
             store.mark_unconfirmed(release_id, "instagram", expected_revision=data["revisionHash"])
-            with share.busy("Instagram upload", 30, linger=share.upload_linger(data["sizeBytes"])):
-                phone.tap(post.x, post.y)
-                time.sleep(20)  # "Step 2 of 3: Processing — You can close Instagram"
-                leave_to_home()  # its feed autoplays video; read nothing there
-            return {"kind": "unconfirmed", "platform": "instagram", "releaseId": release_id, "cover": cover,
-                    "crossposts": crossposts,
+            share_once(data, post)
+            return {"kind": "unconfirmed", **result,
                     "message": "Share tapped; check Instagram, Facebook and Threads for the post before any retry"}
+
+
+def compose(store: Store, data: dict, db: Path, *, commit: bool, story: bool, clock) -> tuple[dict, Element | None]:
+    """Everything before the final tap, from the account check to the verified composer. Returns the
+    result so far and the final button (None for a dry run). Safe to start over from the top."""
+    release_id = data["releaseId"]
+    with share.busy("Instagram via Edits", 1800):
+        preflight.ensure_instagram_account(data["account"])
+        # The profile is the last screen showing the post count before the upload; the
+        # receipt later requires exactly one more post plus the first-frame tile.
+        try:
+            receipts.save_baseline(db.parent, release_id, "instagram", receipts.instagram_profile(
+                elements("user-switch-title-button", "user-detail-header-media-button")))
+        except Exception as exc:  # the receipt then fails closed; posting is not blocked
+            share.stage(f"instagram_baseline_unread: {type(exc).__name__}")
+        if commit and store.phone_checks()["removeAfterPost"]:
+            # The project this upload creates in Edits is the one cleanup may trash later. Noted
+            # again on every try, so a project an earlier try left behind is never taken for it.
+            try:
+                from scripts import phone_cleanup
+                phone_cleanup.note_projects(db.parent, release_id)
+            except Exception as exc:  # cleanup then skips this release; posting is not blocked
+                share.stage(f"edits_projects_unread: {type(exc).__name__}")
+        leave_to_home()
+        share.layout(refresh=True)
+        share.open_source_file(data)
+        repair.composer_opened(INSTAGRAM_BUNDLE, release_id)
+        share.choose_share_app("Edits", expected_bundle=EDITS_BUNDLE)
+        edits_export(data)
+        cover = prove_cover(data, db.parent / "evidence")
+        type_caption(data["caption"])
+        if data["mode"] == "schedule":
+            return schedule_composer(data, cover, commit=commit, clock=clock)
+        if share.pixels_only():
+            crossposts = set_crossposts(data["crossposts"], story=story)
+            share.stage(f"instagram_highest_quality_{highest_quality().replace(' ', '_')}")
+        else:
+            crossposts = crossposts_on({p: CROSSPOSTS[p] for p in data["crossposts"]},
+                                       {p: s for p, s in CROSSPOSTS.items() if p not in data["crossposts"]},
+                                       turn_off=True)
+            not_scheduled()
+        count = len(data["crossposts"])
+        post = composer_ready(data["caption"], profiles=f"{count} profile{'s' if count != 1 else ''}" if count else "")
+        result = {"platform": "instagram", "releaseId": release_id, "cover": cover, "crossposts": crossposts}
+        if not commit:
+            # A dry run leaves no composer behind: a later run would reopen on it.
+            preflight.discard_composer(elements(SHARE_ID, "Cancel"))
+            return result, None
+        return result, post
+
+
+def share_once(data: dict, post: Element) -> None:
+    """The one Share or Schedule tap, already recorded as unconfirmed, and the upload it starts."""
+    linger = share.upload_linger(data["sizeBytes"])
+    with share.busy("Instagram upload", 30, linger=linger):
+        share.note_upload(INSTAGRAM_BUNDLE, linger * 3)  # nothing force-quits Instagram until it is over
+        share.final_tap(phone, post.x, post.y, "Instagram")
+        repair.composer_closed(INSTAGRAM_BUNDLE)
+        time.sleep(20)  # "Step 2 of 3: Processing — You can close Instagram"
+        leave_to_home()  # its feed autoplays video; read nothing there
 
 
 def main() -> None:

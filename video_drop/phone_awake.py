@@ -9,7 +9,8 @@ auto-lock-options-*): Settings rows are Buttons named com.apple.settings.<page>;
 Cell POWER_MODE_SPECIFIER_IDENTIFIER -> Switch LOW_POWER_MODE_IDENTIFIER_SWITCH (value "1" =
 on); Display & Brightness -> Cell AUTOLOCK -> one Cell per choice named by its seconds ("30",
 "60", ... "-1" = Never), the chosen one with a "checkmark" Button on its row. Only these names
-authorize a tap; anything else stops the run before media enters an app.
+authorize a tap. A row this iPhone does not list by name is looked for once by its words on the
+screen; one that is not there at all is skipped, and the post goes on without it.
 """
 
 from __future__ import annotations
@@ -18,6 +19,8 @@ import time
 import zlib
 from contextlib import contextmanager
 
+from . import failure_capture, ocr
+from .phone_changes import AWAKE, Changes
 from .phone_ui import PhoneLayout
 from .screens.snapshot import Element
 
@@ -32,8 +35,30 @@ CHECKMARK = "checkmark"
 CHOICE_IDS = (CHECKMARK, "30", "60", "120", "180", "240", "300", NEVER)
 
 
+# The rows' own words, for an iOS version that names them differently.
+ROW_WORDS = {BATTERY: "battery", POWER_MODE: "power mode", DISPLAY: "display & brightness", AUTO_LOCK: "auto-lock"}
+
+
 class AwakeError(RuntimeError):
     pass
+
+
+def row_by_words(phone, name: str) -> Element | None:
+    """A Settings row found by the words OCR reads on it, with the value beside it in its label."""
+    words = ROW_WORDS.get(name)
+    if words is None:
+        return None
+    layout = _layout(phone)
+    try:
+        rows = ocr.screen_rows(phone.screenshot(), layout.width)
+    except Exception:  # noqa: BLE001 - no text to read: the row stays unfound
+        return None
+    found = [r for r in rows if r["text"].casefold() == words and 0.12 * layout.height < r["y"] < 0.9 * layout.height]
+    if len(found) != 1:
+        return None
+    row = found[0]
+    beside = " ".join(r["text"] for r in rows if r is not row and abs(r["y"] - row["y"]) < 12 and r["x"] > row["x"])
+    return Element("Cell", f"{row['text']}, {beside}".strip(", "), name, "", 0.0, row["y"] - 22.0, layout.width, 44.0)
 
 
 def _elements(phone, names: tuple[str, ...]) -> tuple[Element, ...]:
@@ -104,6 +129,8 @@ def find_row(phone, name: str, types: tuple[str, ...]) -> Element:
             continue
         # Not listed by id: the row is below or above the page. Swipe, and a page that looks the
         # same after the swipe (and again after a pause, for a page still loading) is at its end.
+        if (row := row_by_words(phone, name)) is not None:
+            return row
         before = _page_signature(phone)
         if last is not None and before == last:
             time.sleep(1.0)
@@ -144,12 +171,14 @@ def _power_mode_page(phone) -> None:
                 raise
 
 
-def set_low_power(phone, on: bool) -> bool:
-    """Set Low Power Mode, proven by a second read. True only if this changed it."""
+def set_low_power(phone, on: bool, *, changing=lambda: None) -> bool:
+    """Set Low Power Mode, proven by a second read. True only if this changed it; ``changing`` is
+    called just before the tap."""
     _power_mode_page(phone)
     switch = _low_power_switch(phone)
     if (switch.value == "1") == on:
         return False
+    changing()
     phone.tap(switch.x, switch.y)
     time.sleep(1.5)
     if (_low_power_switch(phone).value == "1") != on:
@@ -173,7 +202,7 @@ def _auto_lock_page(phone) -> None:
     _open(phone, AUTO_LOCK, ("Cell",))
 
 
-def set_auto_lock(phone, choice: str) -> str | None:
+def set_auto_lock(phone, choice: str, *, changing=lambda before: None) -> str | None:
     """Choose an Auto-Lock time; returns the one it replaced, None if it already was `choice`.
 
     The Display page's row already names the current time ("Auto-Lock, Never"), so a phone
@@ -189,6 +218,7 @@ def set_auto_lock(phone, choice: str) -> str | None:
     if before == choice:
         return None
     row = find_row(phone, choice, ("Cell",))
+    changing(before)
     phone.tap(row.x, row.y)
     time.sleep(1.2)
     if checked_choice(_elements(phone, CHOICE_IDS)) != choice:
@@ -196,24 +226,40 @@ def set_auto_lock(phone, choice: str) -> str | None:
     return before
 
 
+def restore_awake(phone, changes: Changes) -> None:
+    """Put Auto-Lock and Low Power Mode back as the owner had them; what fails stays recorded."""
+    problem = None
+    for key, put_back in (("autoLock", lambda was: set_auto_lock(phone, was)),
+                          ("lowPower", lambda was: set_low_power(phone, True))):
+        if key in changes.values:
+            try:
+                put_back(changes.values[key])
+                changes.done(key)
+            except Exception as exc:  # noqa: BLE001 - the other one is still put back
+                problem = problem or exc
+    phone.press_home()
+    if problem is not None:
+        raise problem
+
+
 @contextmanager
 def stay_awake(phone):
-    """Low Power Mode off and Auto-Lock at Never for the run; each restored only if changed here."""
-    low_power_was_on = False
-    auto_lock_was = None
-    from .phone_focus import mark
+    """Low Power Mode off and Auto-Lock at Never for the run; each restored only if changed here.
+
+    One that cannot be set never keeps the other from being set; only when neither can is that
+    raised, and the caller goes on without them."""
+    from .phone_focus import extra, mark
+    changes = Changes(failure_capture.CURRENT.get("state"), AWAKE)
+    mark("prepare_settings")
     try:
-        mark("prepare_settings")
-        low_power_was_on = set_low_power(phone, False)
-        auto_lock_was = set_auto_lock(phone, NEVER)
+        first = extra("Low Power Mode", lambda: set_low_power(
+            phone, False, changing=lambda: changes.note("lowPower", True)))
+        second = extra("Auto-Lock", lambda: set_auto_lock(
+            phone, NEVER, changing=lambda before: changes.note("autoLock", before)))
+        if first is not None and second is not None:
+            raise first
         phone.press_home()
         yield
     finally:
         mark("restore_settings")
-        try:
-            if auto_lock_was is not None:
-                set_auto_lock(phone, auto_lock_was)
-            if low_power_was_on:
-                set_low_power(phone, True)
-        finally:
-            phone.press_home()
+        restore_awake(phone, changes)

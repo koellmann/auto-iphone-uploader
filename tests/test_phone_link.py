@@ -43,6 +43,35 @@ class PhoneLinkRecoveryTests(unittest.TestCase):
                 result = wait_ready(10, status=lambda: True, sleep=clock.sleep, clock=clock.time, state=state)
             self.assertEqual(result["state"], "needs-replug")
 
+    def test_a_waiting_caller_gets_the_named_reason_and_a_missing_supervisor_is_started(self):
+        clock, started = Clock(), []
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+
+            def wait(status, seconds=30):
+                with mock.patch.object(link_supervisor, "read_status", lambda s=None: status):
+                    return wait_ready(seconds, status=lambda: False, sleep=clock.sleep, clock=clock.time, state=state,
+                                      start=started.append)
+
+            self.assertEqual(wait({"state": "unplugged", "alive": True, "needs": "unlock"})["needs"], "unlock")
+            self.assertEqual((clock.now, started), (30.0, []))
+            self.assertTrue((state / "link-request").is_file())
+            # No wait helps against an ended signing: the caller hears it at once.
+            self.assertEqual(wait({"state": "recovering-runner", "alive": True, "needs": "sign"})["needs"], "sign")
+            self.assertEqual(clock.now, 30.0)
+            self.assertEqual(wait({"state": "stopped", "alive": False}, 0)["needs"], "")
+            self.assertEqual(started, [])
+            wait({"state": "stopped", "alive": False})
+            self.assertEqual(started, [state])
+
+    def test_a_failed_recovery_carries_the_named_reason(self):
+        status = {"state": "unplugged", "alive": True, "needs": "replug", "message": "Unplug the iPhone"}
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(link_supervisor, "read_status", lambda s=None: status):
+            answer, _released, _started = self.run_recover([False] * 50, supervised=True, state=Path(tmp))
+        self.assertFalse(answer)
+        self.assertEqual((answer.needs, answer.message), ("replug", "Unplug the iPhone"))
+
     def test_supervisor_is_asked_instead_of_restarting_from_the_script(self):
         with tempfile.TemporaryDirectory() as tmp:
             ok, released, started = self.run_recover([False] * 6 + [True], supervised=True, state=Path(tmp))

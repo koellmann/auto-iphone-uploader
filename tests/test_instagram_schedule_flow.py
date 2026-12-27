@@ -217,7 +217,7 @@ class ScheduleSheetTests(unittest.TestCase):
         for patch in patches:
             patch.start()
         try:
-            with self.assertRaisesRegex(ig.Stop, "iPhone's date differs"):
+            with self.assertRaisesRegex(ig.share.NeedsOwner, "iPhone's date differs"):
                 ig.schedule_reel(datetime(2026, 10, 2, 10, 0, tzinfo=NEW_YORK), NOW + timedelta(days=3))
         finally:
             for patch in reversed(patches):
@@ -324,7 +324,8 @@ class SubmitTests(unittest.TestCase):
             for patch in patches:
                 patch.start()
             try:
-                result = ig.schedule_and_submit(store, data, {"difference": 1.0}, commit=True, clock=lambda: NOW)
+                composed, button = ig.schedule_composer(data, {"difference": 1.0}, commit=True, clock=lambda: NOW)
+                result = ig.submit_schedule(store, data, composed, button, clock=lambda: NOW)
             finally:
                 for patch in reversed(patches):
                     patch.stop()

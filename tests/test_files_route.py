@@ -127,7 +127,8 @@ class ReleaseRouteTests(unittest.TestCase):
         self.assertEqual(self.db.stat().st_mtime_ns, before)
 
     def test_open_source_file_always_opens_through_files(self):
-        with patch.object(phone_youtube, "FilesApp") as files, patch.object(phone_youtube, "stage"):
+        with patch.object(phone_youtube, "FilesApp") as files, patch.object(phone_youtube, "stage"), \
+                patch.object(phone_youtube.phone_space, "free_bytes", return_value=None):
             for provider, folders in (("OneDrive", ("Files", "_Clips")), ("Dropbox", ("_Clips",))):
                 phone_youtube.open_source_file(self.data(provider), db=self.db, clouds=self.clouds)
                 target, size = files.return_value.open_file.call_args.args
@@ -138,6 +139,7 @@ class ReleaseRouteTests(unittest.TestCase):
                 self.assertRaisesRegex(phone_youtube.PhoneUploadError, "does not match"):
             phone_youtube.open_source_file({**self.data("Dropbox"), "sizeBytes": 1}, db=self.db, clouds=self.clouds)
         with patch.object(phone_youtube, "FilesApp") as files, patch.object(phone_youtube, "stage"), \
+                patch.object(phone_youtube.phone_space, "free_bytes", return_value=None), \
                 self.assertRaisesRegex(phone_youtube.PhoneUploadError, "switched off"):
             files.return_value.open_file.side_effect = FilesError("Dropbox is switched off in the Files app")
             phone_youtube.open_source_file(self.data("Dropbox"), db=self.db, clouds=self.clouds)

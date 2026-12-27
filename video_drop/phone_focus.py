@@ -1,10 +1,12 @@
-"""Do Not Disturb guard for native iPhone upload runs.
+"""Do Not Disturb, rotation lock and keep-awake for native iPhone upload runs.
+
+They help a run but never stop one: what cannot be set is reported and the run goes on, and what
+was changed is put back afterwards, later if the phone cannot be reached then.
 
 Recorded on iOS 26.7: Control Center's Focus module is one Button
 named "focus-module". Its value is empty while no Focus is on and reads
 "Do Not Disturb" while DND is on. Tapping it opens the Focus menu, whose modes
-are Buttons named "mode-<Focus>". Only those names authorize a tap; an unknown
-layout stops before media enters a platform composer.
+are Buttons named "mode-<Focus>". Only those names authorize a tap.
 
 Reading the menu's tree right after choosing a mode froze WebDriverAgent on the
 reference phone, so a mode tap is never followed by a read on that screen: the
@@ -16,6 +18,8 @@ from __future__ import annotations
 import time
 from contextlib import ExitStack, contextmanager, nullcontext
 
+from . import failure_capture, repair
+from .phone_changes import CONTROL_CENTER, Changes
 from .phone_ui import PhoneLayout
 from .screens.snapshot import Element, elements_from_tree
 
@@ -287,7 +291,7 @@ def upright(phone, *, settle: float = 1.5) -> None:
 MENU_EMPTY = (220.0, 790.0)  # below the Focus modes: leaves the menu (measured 2026-10-01)
 
 
-def _set_control_center(phone, *, dnd: bool | None, lock: bool | None) -> dict:
+def _set_control_center(phone, *, dnd: bool | None, lock: bool | None, changing=lambda key: None) -> dict:
     """Set Do Not Disturb and rotation lock in ONE Control Center visit, proven in place.
 
     Before, each was its own visit and each was proven by closing and reopening Control
@@ -298,6 +302,7 @@ def _set_control_center(phone, *, dnd: bool | None, lock: bool | None) -> dict:
     changed = {}
     if lock is not None and _rotation_locked(elements) != lock:
         switch = _rotation_switch(elements)
+        changing("rotation")
         phone.tap(switch.x, switch.y)
         changed["lock"] = True
         time.sleep(0.5)
@@ -307,6 +312,7 @@ def _set_control_center(phone, *, dnd: bool | None, lock: bool | None) -> dict:
         module = _one(elements, MODULE)
         phone.tap(module.x, module.y)
         mode = _one(_settle(phone, DND_MODE), DND_MODE)
+        changing("dnd")
         phone.tap(mode.x, mode.y)
         time.sleep(1.0)
         # Leave the menu before reading anything: a read right after choosing a mode once froze
@@ -337,39 +343,89 @@ def mark(name: str) -> None:
         pass
 
 
+# What this run went on without, in plain words, for the caller to report.
+skipped: list[str] = []
+
+
+def extra(what: str, work) -> Exception | None:
+    """Set one helpful extra. A dropped link is waited for once; any other failure is reported and
+    the run goes on without it. Returns that failure, or None."""
+    for last in (False, True):
+        try:
+            work()
+            return None
+        except Exception as exc:  # noqa: BLE001 - an extra never stops a post
+            if not last and repair.cause(exc) == "link" and _link_back():
+                continue
+            skipped.append(f"{what} could not be set on the iPhone ({repair.plain(exc)}), so the run went on without it")
+            return exc
+
+
+def _link_back() -> bool:
+    from scripts.phone_youtube import recover_link
+    return recover_link()
+
+
+def restore_control_center(phone, changes: Changes) -> None:
+    """Undo Do Not Disturb and rotation lock where a run turned them on; a failure stays recorded."""
+    if changes.values:
+        _set_control_center(phone, dnd=False if "dnd" in changes.values else None,
+                            lock=False if "rotation" in changes.values else None)
+        for key in CONTROL_CENTER:
+            changes.done(key)
+
+
 @contextmanager
 def control_center_guard(phone):
     """Do Not Disturb on and rotation locked for the run; afterwards undo only what this changed."""
+    changes = Changes(failure_capture.CURRENT.get("state"), CONTROL_CENTER)
     mark("prepare_control_center")
-    changed = _set_control_center(phone, dnd=True, lock=True)
+
+    def work() -> None:
+        try:
+            _set_control_center(phone, dnd=True, lock=True, changing=lambda key: changes.note(key, False))
+        except Exception:
+            try:
+                close_control_center(phone)  # left open, it hides every app after it
+            except Exception:  # noqa: BLE001 - the first failure is the one to report
+                pass
+            raise
+
+    extra("Do Not Disturb", work)
     mark("prepared")
     try:
         yield
     finally:
         mark("restore_control_center")
-        if changed:
-            _set_control_center(phone, dnd=False if changed.get("dnd") else None,
-                                lock=False if changed.get("lock") else None)
+        restore_control_center(phone, changes)
         mark("restored_control_center")
+
+
+def restore_left(phone, state) -> None:
+    """Put back what an earlier run changed and could not restore itself."""
+    from .phone_awake import restore_awake
+    from .phone_changes import AWAKE
+
+    restore_control_center(phone, Changes(state, CONTROL_CENTER))
+    awake = Changes(state, AWAKE)
+    if awake.values:
+        restore_awake(phone, awake)
 
 
 def prepare_phone(phone, enabled: bool):
     """One Setting for all of it: Low Power Mode off and
     Auto-Lock at Never, Do Not Disturb on, rotation locked. Each is restored afterwards only
-    if this run changed it, in reverse order."""
+    if this run changed it, in reverse order. None of them can stop the run."""
     if not enabled:
         return nullcontext()
     from .phone_awake import stay_awake
     stack = ExitStack()
-    try:
-        stack.enter_context(stay_awake(phone))
-        stack.enter_context(control_center_guard(phone))
-    except BaseException as exc:
-        # Capture the failing screen now: closing the stack puts Settings away and goes Home.
-        from .failure_capture import snap
-        snap(exc)
-        stack.close()
-        raise
+    for guard in (stay_awake, control_center_guard):
+        try:
+            stack.enter_context(guard(phone))
+        except Exception as exc:  # noqa: BLE001 - see extra()
+            from .failure_capture import snap
+            snap(exc)
     return stack
 
 
@@ -390,6 +446,7 @@ def prepared_session():
     replaces the outcome of the runs themselves."""
     global _session, _session_ready, restore_problem
     _session, _session_ready, restore_problem = ExitStack(), False, None
+    skipped.clear()
     try:
         yield
     finally:
@@ -397,14 +454,16 @@ def prepared_session():
         try:
             stack.close()
         except Exception as exc:  # noqa: BLE001 - reported, never raised over the run's result
-            restore_problem = f"The phone could not be put back as it was: {exc}"[:240]
+            restore_problem = not_restored(exc)
 
 
 @contextmanager
 def run_guards(phone, checks: dict):
     """Upright always, then the phone preparation the owner keeps on (see prepare_phone)."""
-    global _session_ready
-    upright(phone)
+    global _session_ready, restore_problem
+    if _session is None:
+        skipped.clear()
+    extra("The upright screen", lambda: upright(phone))  # each try's own layout() checks it again
     enabled = checks.get("preparePhone", True)
     if _session is not None and enabled:
         if not _session_ready:
@@ -413,11 +472,21 @@ def run_guards(phone, checks: dict):
         guard = nullcontext()
     else:
         guard = prepare_phone(phone, enabled)
-    with guard:
+    guard.__enter__()
+    try:
+        yield
+    except BaseException as exc:
+        # Capture the failing screen now: restoring the guards below opens Control Center.
+        from .failure_capture import snap
+        snap(exc)
+        raise
+    finally:
         try:
-            yield
-        except BaseException as exc:
-            # Capture the failing screen now: restoring the guards below opens Control Center.
-            from .failure_capture import snap
-            snap(exc)
-            raise
+            guard.__exit__(None, None, None)
+        except Exception as exc:  # noqa: BLE001 - reported, never raised over the run's result
+            restore_problem = not_restored(exc)
+
+
+def not_restored(exc: Exception) -> str:
+    return ("The phone could not be put back as it was yet, because "
+            f"{repair.plain(exc)}. It is tried again when the phone is free.")

@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import time
 
-from . import ocr
+from io import BytesIO
+
+from PIL import Image
+
+from . import ocr, repair
 from .phone.helpers import VideoSurfaceError
 from .phone_ui import PhoneLayout
 
@@ -54,6 +58,32 @@ TRIM_X = "trim X (measured)"
 TRIM_X_POINT = (20.0, 86.0)
 
 
+# The thumbnail editor of an unfinished upload: a check mark on a white disc and an X on a dark
+# one, with no text for OCR. Its controls are looked up by id first.
+THUMBNAIL_BACK_ID = "id.metadata.thumbnail_editor.back.button"
+DETAILS_BACK_ID = "id.elements.components.metadata_editor.app_bar.back_button"
+THUMBNAIL_BACK_POINT = (32.0, 98.0)
+THUMBNAIL_DONE_POINT = (408.0, 98.0)
+
+
+def thumbnail_editor(png: bytes, layout: PhoneLayout) -> bool:
+    """Is the thumbnail editor up? Its white disc with a dark check mark, top right, from pixels."""
+    with Image.open(BytesIO(png)) as image:
+        grey = image.convert("L")
+    sx, sy = grey.width / layout.width, grey.height / layout.height
+    x, y = layout.reference_point(*THUMBNAIL_DONE_POINT)
+
+    def light(radius: float) -> list[bool]:
+        steps = range(-6, 7)
+        return [grey.getpixel((int((x + dx * radius / 6) * sx), int((y + dy * radius / 6) * sy))) > 215
+                for dx in steps for dy in steps if dx * dx + dy * dy <= 36]
+
+    disc, mark = light(17.0), light(8.0)
+    outside = [grey.getpixel((int((x + dx) * sx), int((y + dy) * sy))) > 215
+               for dx, dy in ((-24, 0), (0, -25), (0, 25), (-18, -18), (-18, 18))]
+    return sum(disc) / len(disc) > 0.75 and not all(mark) and sum(outside) <= 1
+
+
 # The same editor read by OCR: the back chevron merges into
 # the title ("< Add description") and there is no "Back" text; the chevron sits where the trim
 # screen's X does, so it is tapped at that measured place.
@@ -92,21 +122,51 @@ def home_feed(labels: list[str]) -> bool:
     return "Home" in words and any(chip in words for chip in FEED_CHIPS)
 
 
+# "Add details" and "Set visibility" read by OCR: the back chevron leads the title, at x 41 on the
+# details page and 19 on the pages below it, so it is tapped where the read title begins.
+TITLE_BACK = "back chevron beside the title"
+TITLE_BACK_X = {"Add details": 41.0}
+BACK_TITLES = ("Add details", "Set visibility", "Select audience", "Add tags", "Attributes")
+# What YouTube offers when an unfinished upload is closed. Only a composer this app opened is thrown
+# away; anything else may be the owner's own draft, which is kept.
+KEEP_DRAFT = ("Save draft", "Save as draft", "Save")
+DROP_DRAFT = ("Discard", "Discard changes", "Discard draft", "Delete", "Start over")
+
+
+def leftover_choice(labels: list[str]) -> str | None:
+    """The answer to YouTube's "keep this unfinished upload?" question, or None when it is not asked."""
+    if not any(label.casefold().startswith(("discard changes", "discard this", "discard draft", "save draft?",
+                                            "save this", "save as draft?")) and label.endswith("?")
+               for label in labels):
+        return None
+    if repair.composer_is_ours(YOUTUBE):
+        offered = [word for word in DROP_DRAFT if word in labels]
+    else:
+        offered = [word for word in KEEP_DRAFT if word in labels]
+        if not offered:
+            raise repair.NeedsOwner("YouTube has an unfinished upload open that this app did not start; "
+                                    "save or discard it in YouTube on the phone", look_again=True)
+    return offered[0] if offered else None
+
+
 def exit_target(labels: list[str]) -> str | None:
     """Return the single observed back control, or None at YouTube's tabs."""
     plain = [label.lstrip("<‹ ").strip() for label in labels]
+    if choice := leftover_choice(labels):
+        return choice
     if "Add description" in plain and "Back" not in labels and "Add description" not in labels:
         return DESCRIPTION_BACK
-    if "Swipe up to edit" in labels and "Next" in labels and "Exit editor" not in labels:
+    if "Exit editor" not in labels and "Next" in labels and ("Swipe up to edit" in labels or (
+            "Add sound" in labels and "Choose a part of the video" not in labels and "Exit trim" not in labels)):
         return EDITOR_BACK
     if "You" in labels or home_feed(labels):
         return None
+    if "Back" not in labels and any(title in plain for title in BACK_TITLES):
+        return TITLE_BACK
     if "Subscribe" in labels and "Save" in labels:
         return None  # a Shorts player left open: its tab bar (icons) is still there; the You tab is looked up by id
     if "Accounts" in labels and "Close" in labels:
         return "Close"
-    if "Discard changes?" in labels and "Discard" in labels:
-        return "Discard"
     if "Set visibility" in labels and "Back" in labels:
         return "Back"
     if "Add details" in labels and "Back" in labels:
@@ -130,7 +190,7 @@ def exit_target(labels: list[str]) -> str | None:
             return word
     if any(mark in labels for mark in CLOSE_MARKS):
         return PROMO_CLOSE
-    raise ValueError("YouTube is not on an observed navigation screen")
+    raise ValueError("YouTube is on a screen this app does not know")
 
 
 def feed_with_hidden_tabs(rows: list[dict], layout: PhoneLayout) -> bool:
@@ -155,6 +215,37 @@ def reveal_tab_bar(phone, rows: list[dict]) -> bool:
     return True
 
 
+def exit_by_icon(phone) -> bool:
+    """Leave a page of a restored upload whose way out is an icon without text: found by its id, or
+    the thumbnail editor's X by the disc beside it."""
+    from .phone import capture
+
+    layout = PhoneLayout.from_info(phone.screen_info())
+    lookup = getattr(phone, "elements_by_ids", None)
+    found = list(lookup((THUMBNAIL_BACK_ID, DETAILS_BACK_ID))) if lookup is not None else []
+    if len(found) == 1:
+        rect = found[0]["rect"]
+        phone.tap(float(rect["x"]) + float(rect["width"]) / 2, float(rect["y"]) + float(rect["height"]) / 2)
+    elif thumbnail_editor(capture.pixels_png(), layout):
+        phone.tap(*layout.reference_point(*THUMBNAIL_BACK_POINT))
+    else:
+        return False
+    time.sleep(1.2)
+    return True
+
+
+def reopen(phone) -> None:
+    """YouTube quit for real and opened again: another app, a system screen or an unknown page was up."""
+    from .phone_link import upload_pending
+    if not upload_pending(YOUTUBE):
+        phone.close_app(YOUTUBE)
+    phone.press_home()
+    try:
+        phone.open_app(YOUTUBE, wait_seconds=4)
+    except VideoSurfaceError:
+        pass
+
+
 def open_tabs(phone) -> None:
     # YouTube reopens on whatever was last watched, full screen and landscape-only (2026-10-06,
     # captured): no navigation reads that and WDA cannot turn it upright. Quitting first (about
@@ -170,8 +261,8 @@ def open_tabs(phone) -> None:
         phone.open_app(YOUTUBE, wait_seconds=4)
     except VideoSurfaceError:
         pass
-    reveals = 0
-    for _ in range(5):
+    reveals = reopened = icons = 0
+    for _ in range(8):
         deadline = time.monotonic() + 12
         while True:
             rows = visible_rows(phone)
@@ -192,18 +283,42 @@ def open_tabs(phone) -> None:
                     break
                 except ValueError:
                     pass
+                if icons < 4 and exit_by_icon(phone):
+                    icons += 1
+                    deadline = time.monotonic() + 12
+                    continue
                 if time.monotonic() >= deadline:
-                    raise
+                    if reopened:
+                        raise
+                    reopened, deadline = 1, time.monotonic() + 12
+                    reopen(phone)
                 time.sleep(0.4)
         if target is None:
             return
         if target in (TRIM_X, DESCRIPTION_BACK, EDITOR_BACK):
             point = EDITOR_BACK_POINT if target == EDITOR_BACK else TRIM_X_POINT
             phone.tap(*PhoneLayout.from_info(phone.screen_info()).reference_point(*point))
+        elif target == TITLE_BACK:
+            layout = PhoneLayout.from_info(phone.screen_info())
+            title = [row for row in rows if row["y"] < 0.2 * layout.height
+                     and row["text"].lstrip("<‹ ").strip() in BACK_TITLES]
+            if len(title) != 1:
+                raise ValueError("YouTube's back control is ambiguous")
+            text = title[0]["text"]
+            if text.startswith(("<", "‹")):
+                x = title[0]["x"] - title[0]["w"] / 2 + 5
+            else:
+                x = layout.reference_point(TITLE_BACK_X.get(text.strip(), 19.0), 0)[0]
+            phone.tap(x, title[0]["y"])
         elif target == PROMO_CLOSE:
             # The offer's X sits in a top corner; an "x" anywhere else is not it.
             height = PhoneLayout.from_info(phone.screen_info()).height
             marks = [row for row in rows if row["text"] in CLOSE_MARKS and row.get("y", height) < 0.2 * height]
+            if len(marks) != 1 and not reopened:
+                # An "X" read elsewhere is no offer: a Home Screen with the X app's icon, for one.
+                reopened = 1
+                reopen(phone)
+                continue
             if len(marks) != 1:
                 raise ValueError("YouTube shows an offer this app cannot close; close it on the phone once")
             phone.tap(marks[0]["x"], marks[0]["y"])

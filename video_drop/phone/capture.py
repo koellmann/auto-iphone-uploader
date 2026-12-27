@@ -20,7 +20,7 @@ import time
 from pathlib import Path
 
 from . import device
-from .wda_client import WDAClient, WDAError
+from .wda_client import WDAClient, WDAError, is_silent
 
 
 class CaptureError(WDAError):
@@ -44,7 +44,9 @@ def _wda_screenshot() -> bytes | None:
     if time.time() < _wda_dead_until:
         return None
     if _wda is None:
-        _wda = WDAClient(timeout=5)
+        _wda = WDAClient(timeout=3)  # the slowest of 341 logged screenshots took 0.9s
+    if is_silent(getattr(_wda, "base_url", "")):
+        return None  # it is stuck on another request; go-ios reads the screen without it
     try:
         return _wda.screenshot()
     except WDAError:
@@ -61,13 +63,16 @@ def _go_ios_screenshot() -> bytes:
     with tempfile.TemporaryDirectory() as td:
         out = Path(td) / "shot.png"
         flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-        proc = subprocess.run(
-            [exe, *device.pin_udid(["screenshot", "--output", str(out)])],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            creationflags=flags,
-        )
+        try:
+            proc = subprocess.run(
+                [exe, *device.pin_udid(["screenshot", "--output", str(out)])],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                creationflags=flags,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise CaptureError("go-ios gave no screenshot within 10s") from exc
         if not out.exists() or out.stat().st_size == 0:
             raise CaptureError(
                 "go-ios screenshot failed. Is the phone unlocked and the developer "

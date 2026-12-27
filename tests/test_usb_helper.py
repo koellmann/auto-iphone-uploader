@@ -166,8 +166,16 @@ class ScriptGuaranteesTests(unittest.TestCase):
         self.assertNotIn("$body.instance", self.script)
         self.assertNotIn("$body.id", self.script)
         # pnputil and taskkill are called by absolute System32 path with fixed switches.
-        self.assertIn('"$env:SystemRoot\\System32\\pnputil.exe" /restart-device', self.script)
+        self.assertIn('"$env:SystemRoot\\System32\\pnputil.exe" /enable-device', self.script)
         self.assertIn('"$env:SystemRoot\\System32\\taskkill.exe" /F /IM $AppleServiceImage', self.script)
+
+    def test_the_iphone_is_never_disabled_and_a_port_reconnect_leaves_apples_program_running(self):
+        for banned in ("Disable-PnpDevice", "/disable-device", "/restart-device", "AppleMobileDeviceProcess"):
+            self.assertNotIn(banned, self.script)
+        reconnect = self.script.split("function Restart-IphoneUsbDevice")[1].split("$Commands = @{")[0]
+        for banned in ("Service", "taskkill"):
+            self.assertNotIn(banned, reconnect)
+        self.assertIn(f"$HelperVersion = {usb_helper.HELPER_VERSION}", self.installer)
 
     def test_installer_locks_the_folder_and_grants_start_to_one_user(self):
         self.assertIn("/inheritance:r", self.installer)
