@@ -22,12 +22,12 @@ from .core import Store, digest, next_slot, threads_post_refusal, utc_now
 from .slot_posts import SlotPost, plan_slot_posts, receipts_due
 from .analyze import OLLAMA, TEXT_MODEL, VISION_MODEL, analyze
 from .accounts import load_targets
+from . import direct
+from .direct import status as direct_status
 from .watch import WatchFolder, complete_video, eligible
 from .runtime_identity import source_fingerprint
 from .phone_space import ensure_room, free_bytes
 from . import localsend, phone_files, phone_library, taught_taps, usb_copy
-from . import direct
-from .direct import status as direct_status
 from . import cloud_sync, edits_cleanup, link_supervisor, phone_link, phone_lock, receipt_sweep, release_run, setup_check, timezones
 
 ROOT = Path(__file__).resolve().parent.parent
