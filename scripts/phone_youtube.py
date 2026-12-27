@@ -296,11 +296,16 @@ ICON_IDS = {"Back": youtube_nav.DETAILS_BACK_ID}
 ROW_GLYPH = re.compile(r"^\S\s+")
 
 
+def ocr_key(text: str) -> str:
+    """Text as OCR can tell it apart: it reads "AI use" as "Al use"."""
+    return text.casefold().replace("l", "i").replace("|", "i")
+
+
 def matches(label: str, *, exact: bool = True) -> list[dict]:
-    needle = label.casefold()
+    needle = ocr_key(label)
 
     def reads(text: str) -> bool:
-        text = text.casefold()
+        text = ocr_key(text)
         return needle in (text, ROW_GLYPH.sub("", text)) if exact else needle in text
 
     found = [row for row in screen() if layout().contains(row) and reads(row["text"])]
@@ -1188,14 +1193,17 @@ def prepare_youtube(data: dict) -> None:
     open_row("AI use, Tags", exact=False, opened=lambda: bool(matches("Attributes")) and bool(matches("Add tags")))
     tap("AI use", exact=False)
     assert_visible("AI use")
-    choose_unlabeled_radio("No")
+    choose_unlabeled_radio("No", row_id="No")
     tap("Back")
     assert_visible("Attributes")
-    tap("Add tags")
-    phone.type_text(", ".join(data["tags"]) + ",")
-    if matches("Tags must have", exact=False):
-        raise PhoneUploadError("YouTube rejected one or more tags")
-    leave_text_editor("Add details")
+    if data["tags"]:
+        tap("Add tags")
+        phone.type_text(", ".join(data["tags"]) + ",")
+        if matches("Tags must have", exact=False):
+            raise PhoneUploadError("YouTube rejected one or more tags")
+        leave_text_editor("Add details")
+    else:
+        tap("Back")
     assert_visible("Upload Short")
     stage("ready_to_upload")
 
