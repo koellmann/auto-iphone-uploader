@@ -37,7 +37,7 @@ from PIL import Image
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from video_drop import phone_lock  # noqa: E402
+from video_drop import phone_lock, phone_owner  # noqa: E402
 
 from video_drop import receipts as rc  # noqa: E402
 from video_drop.accounts import load_targets  # noqa: E402
@@ -131,9 +131,12 @@ def open_profile(bundle: str, tab: tuple[float, float]) -> None:
 
 
 def leave() -> None:
+    if phone_owner.taken():
+        return
     try:
         from video_drop.phone import device
         release_frozen_app(device.ios_path())
+        phone_owner.at_home()
     except Exception:
         pass
 
@@ -340,7 +343,7 @@ def run(release_id: int, db: Path, *, platform: str = "all", posts_before: int |
             share.connect_sidetap()
             global phone
             phone = share.phone
-            phone.unlock()
+            share.wake(phone, "the receipt check")
             share.layout(refresh=True)
         with share.busy("Receipts", 600) if needs_phone else contextlib.nullcontext():
             for name in waiting:

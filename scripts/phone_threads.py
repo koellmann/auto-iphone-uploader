@@ -20,7 +20,6 @@ import argparse
 import json
 import os
 import sys
-import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -34,6 +33,7 @@ from video_drop.phone.helpers import VideoSurfaceError  # noqa: E402
 from video_drop.phone_focus import optional_focus, run_guards  # noqa: E402
 
 phone = share.phone
+THREADS_BUNDLE = "com.burbn.barcelona"
 
 
 def _plain(text: str) -> str:
@@ -101,11 +101,11 @@ def paste_exact_caption(caption: str) -> None:
     unique(composer_rows(), caption, kind="TextView")
 
 
-def prepare(data: dict) -> None:
-    phone.unlock()
+def prepare(data: dict) -> dict:
+    """The verified composer; returns its Post button."""
     share.layout(refresh=True)
     share.open_source_file(data)
-    share.choose_share_app("Threads", expected_bundle="com.burbn.barcelona")
+    share.choose_share_app("Threads", expected_bundle=THREADS_BUNDLE)
     rows = composer_rows()
     unique(rows, "New thread")
     unique(rows, data["account"], kind="Link")
@@ -115,7 +115,7 @@ def prepare(data: dict) -> None:
     unique(rows, data["caption"], kind="TextView")
     unique(rows, data["account"], kind="Link")
     unique(rows, "Remove video at attached item #1", kind="Button")
-    unique(rows, "Post this thread", kind="Button")
+    return unique(rows, "Post this thread", kind="Button")
 
 
 @phone_lock.locked("Threads")
@@ -129,29 +129,24 @@ def run(release_id: int, db: Path, *, commit: bool = False) -> dict:
         share.connect_sidetap()
         global phone
         phone = share.phone
-        phone.unlock()
-        with share.busy("Threads preparation", 600), run_guards(phone, store.phone_checks()):
-            for attempt in range(3):
-                try:
-                    prepare(data)
-                    break
-                except share.WDAError as exc:
-                    if attempt == 2 or not share.recover_link():
-                        raise share.PhoneUploadError("The phone link could not be restored for Threads; nothing was posted") from exc
-                    time.sleep(1)
+        share.wake(phone, "Threads")
+
+        def work(attempt) -> dict:
+            with share.busy("Threads preparation", 600):
+                return prepare(data)
+
+        with run_guards(phone, store.phone_checks()):
+            post = share.prepare_run(work, app="Threads", bundles=(THREADS_BUNDLE,), store=store,
+                                     release_id=release_id, platform="threads")
             if not commit:
                 return {"kind": "ready", "platform": "threads", "releaseId": release_id}
             # Record uncertainty before the final tap. A WDA timeout after this
             # point can mean a successful post, so the script cannot replay it.
             store.mark_unconfirmed(release_id, "threads", expected_revision=data["revisionHash"])
-            rows = composer_rows()
-            unique(rows, data["caption"], kind="TextView")
-            unique(rows, data["account"], kind="Link")
-            unique(rows, "Remove video at attached item #1", kind="Button")
-            post = unique(rows, "Post this thread", kind="Button")
             # Threads uploads after the tap and lands on its autoplaying feed: shield the link, read nothing.
             with share.busy("Threads upload", 30, linger=share.upload_linger(data["sizeBytes"])):
-                phone.tap(post["x"], post["y"])
+                share.note_upload(THREADS_BUNDLE, share.upload_linger(data["sizeBytes"]) * 3)
+                share.final_tap(phone, post["x"], post["y"], "Threads")
             return {"kind": "unconfirmed", "platform": "threads", "releaseId": release_id,
                     "message": "Final tap sent; check native Threads receipt before any retry"}
 

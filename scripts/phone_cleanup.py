@@ -127,7 +127,7 @@ def run(release_id: int, db: Path, *, dry_run: bool = False, now=None) -> dict:
         return {"kind": "done", "releaseId": release_id, "cleanup": note["cleanup"]}
     share.connect_sidetap()
     phone = share.phone
-    phone.unlock()
+    share.wake(phone, "the Edits clean-up")
     share.layout(refresh=True)
     result: dict
     with share.busy("Edits cleanup", 120):

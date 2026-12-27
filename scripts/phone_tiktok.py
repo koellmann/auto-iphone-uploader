@@ -19,7 +19,12 @@ by the PhoneLayout safe-area helpers:
 
 Every other control comes from the live tree. Because the Next point is inside
 the Post button of the screen that follows, TikTok is force-quit before each
-run (no stale composer can be showing) and Next is tapped exactly once.
+try (no stale composer can be showing) and Next is tapped once in each.
+
+The account is read from TikTok's own profile, by pixels only. A URL opens the profile
+without the feed that plays on a cold start; the Profile tab is the second way there, and a
+driver that freezes on that tap does not matter: the profile is read over USB, and TikTok is
+closed over USB before the driver is asked anything again.
 
 The cover must be the video's first frame, compared against a screenshot that
 is kept as evidence; otherwise the run stops. A final tap is recorded as
@@ -36,6 +41,7 @@ import re
 import subprocess
 import sys
 import time
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
@@ -44,7 +50,7 @@ from PIL import Image, ImageChops, ImageStat
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-from video_drop import phone_lock, turbo  # noqa: E402
+from video_drop import failure_capture, phone_lock, phone_owner, repair, turbo  # noqa: E402
 
 from video_drop.core import Store, digest, utc_now  # noqa: E402
 from video_drop.accounts import load_targets, require_target  # noqa: E402
@@ -64,7 +70,6 @@ VIDEO_POINT = (155.0, 828.0)
 NEXT_POINT = (325.0, 896.0)
 SHEET_SETTLE = 6.0
 EDITOR_SETTLE = 10.0
-PREPARE_ATTEMPTS = 3
 # Recorded post screen vs its source: first frame 2.7; frames 1-10 s into the same clip 10.5-13.8.
 COVER_LIMIT = 8.0
 # Keyboard-up Post pill: 56 pt wide, 16 pt from the trailing edge.
@@ -289,8 +294,66 @@ def wait_for_profile(timeout: float = 15) -> str:
         time.sleep(1)
 
 
-def open_profile() -> str:
+# Ways to TikTok's own profile that never show the feed. TikTok documents none of them: whichever
+# one shows the profile on this phone is remembered and used first from then on.
+PROFILE_URLS = ("snssdk1233://user/profile", "tiktok://user/profile", "https://www.tiktok.com/@{handle}")
+PROFILE_ROUTE = "tiktok-profile-route.json"
+PROFILE_URL_MISSES = 2
+
+
+def profile_route() -> dict:
+    try:
+        return json.loads((Path(failure_capture.CURRENT["state"]) / PROFILE_ROUTE).read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def keep_profile_route(route: dict) -> None:
+    if failure_capture.CURRENT["state"] is not None:
+        (Path(failure_capture.CURRENT["state"]) / PROFILE_ROUTE).write_text(json.dumps(route), encoding="utf-8")
+
+
+def profile_by_url(expected: str) -> str | None:
+    """The active account from the profile a URL opens, or None when no URL leads there.
+
+    Only the owner's own profile has the "Edit" control profile_account() asks for, so opening
+    another account's page, a web page or the feed never proves anything."""
+    route = profile_route()
+    if not share.pixels_only() or not route.get("url") and route.get("misses", 0) >= PROFILE_URL_MISSES:
+        return None
+    for url in dict.fromkeys(([route["url"]] if route.get("url") else []) + list(PROFILE_URLS)):
+        leave_tiktok()
+        try:
+            phone.open_url(url.format(handle=expected.lstrip("@")))
+        except share.WDAError as exc:
+            if repair.cause(exc) == "link" and not share.recover_link():
+                raise
+            continue
+        phone.note_front_app(TIKTOK_BUNDLE)
+        try:
+            handle = wait_for_profile(8)
+        except share.PhoneUploadError:
+            continue
+        keep_profile_route({"url": url})
+        return handle
+    keep_profile_route({"misses": route.get("misses", 0) + 1})
+    return None
+
+
+def tap_profile_tab(tab: dict) -> None:
+    """Tap Profile over the playing feed without waiting for the app to go idle, which it never does.
+    A driver that freezes here has usually landed the tap: the profile is then read over USB."""
+    try:
+        with getattr(phone, "media_profile", nullcontext)():
+            phone.tap(tab["x"], tab["y"])
+    except share.WDAError as exc:
+        share.stage(f"tiktok_profile_tap: {type(exc).__name__}")
+
+
+def open_profile(expected: str = "") -> str:
     """TikTok's own profile, reached and read from pixels: it cold-starts into a playing feed."""
+    if expected and (handle := profile_by_url(expected)):
+        return handle
     phone.close_app(TIKTOK_BUNDLE)
     try:
         phone.open_app(TIKTOK_BUNDLE, wait_seconds=3)
@@ -302,7 +365,7 @@ def open_profile() -> str:
         tabs = [row for row in share.pixel_rows()
                 if row["text"].strip().casefold() == "profile" and share.layout().relative_band(row, top=0.85)]
         if len(tabs) == 1:
-            phone.tap(tabs[0]["x"], tabs[0]["y"])
+            tap_profile_tab(tabs[0])
             return wait_for_profile()
         if time.monotonic() >= deadline:
             raise share.PhoneUploadError("TikTok's Profile tab did not appear; nothing was posted")
@@ -313,7 +376,7 @@ def ensure_tiktok_account(expected: str) -> None:
     """TikTok posts to whichever account is active, so prove it, and switch when another one is."""
     share.stage("tiktok_account")
     expected = "@" + expected.lstrip("@").casefold()
-    if open_profile() == expected:
+    if open_profile(expected) == expected:
         return
     layout = share.layout()
     header = [row for row in share.pixel_rows() if row["y"] < 0.12 * layout.height
@@ -326,21 +389,22 @@ def ensure_tiktok_account(expected: str) -> None:
     options = [row for row in share.pixel_rows() if row["y"] > 0.3 * layout.height
                and row["text"].strip().split(" ")[0].lstrip("@").casefold() == expected[1:]]
     if len(options) != 1:
-        raise share.PhoneUploadError(f"TikTok's account switcher shows {len(options)} rows for {expected}; "
-                                     "nothing was posted")
+        raise share.NeedsOwner(f"TikTok's account switcher shows {len(options)} rows for {expected}; "
+                               "sign that account in on the phone. Nothing was posted", look_again=True)
     phone.tap(options[0]["x"], options[0]["y"])
     time.sleep(4)
-    if (actual := open_profile()) != expected:
+    if (actual := open_profile(expected)) != expected:
         raise share.PhoneUploadError(f"TikTok shows {actual}, not {expected}; nothing was posted")
 
 
 def open_share_sheet(data: dict) -> None:
-    """Retryable part: nothing in TikTok is open yet."""
-    phone.unlock()
+    """The approved account proven active, then the exact file in the iOS share sheet."""
     share.layout(refresh=True)
     ensure_tiktok_account(data["account"])
-    # A composer left open by an earlier stop could sit under the measured Next point.
+    # A composer left open by an earlier stop could sit under the measured Next point, and a driver
+    # frozen by the feed only answers again once TikTok is gone.
     phone.close_app(TIKTOK_BUNDLE)
+    share.recover_link()
     share.open_source_file(data)
 
 
@@ -349,6 +413,7 @@ def leave_tiktok() -> None:
     try:
         from video_drop.phone import device
         release_frozen_app(device.ios_path())
+        phone_owner.at_home()
         subprocess.run([device.ios_path(), "kill", TIKTOK_BUNDLE], capture_output=True, timeout=30)
     except Exception:
         return  # TikTok may still be in front: the video guard stays on
@@ -356,7 +421,7 @@ def leave_tiktok() -> None:
 
 
 def compose(data: dict, frame: Image.Image, evidence_dir: Path) -> dict:
-    """Open TikTok's composer, prove the cover, and enter the caption. Never retried."""
+    """Open TikTok's composer, prove the cover, and enter the caption."""
     layout = share.layout()
     share.choose_share_app("TikTok")
     # A share sheet, not open_app(), put TikTok in front: tell ui_tree()'s video guard, so no
@@ -415,37 +480,36 @@ def run(release_id: int, db: Path, *, commit: bool = False, not_after: datetime 
         share.connect_sidetap()
         global phone
         phone = share.phone
-        phone.unlock()
-        with share.busy("TikTok preparation", 900), run_guards(phone, store.phone_checks()), \
+        share.wake(phone, "TikTok")
+
+        def work(attempt) -> tuple[dict, Element]:
+            with share.busy("TikTok preparation", 900):
+                open_share_sheet(data)
+                evidence = compose(data, frame, db.parent / "evidence")
+                return evidence, composer_ready(live(), data["caption"], screen_image())
+
+        with run_guards(phone, store.phone_checks()), \
                 turbo.session(db.parent, "tiktok", data["account"], live=share.pixels_only()):
-            # Nothing is public before mark_unconfirmed, so preparation can start over after a link hiccup.
-            for attempt in range(PREPARE_ATTEMPTS):
-                try:
-                    open_share_sheet(data)
-                    evidence = compose(data, frame, db.parent / "evidence")
-                    break
-                except share.WDAError as exc:
-                    turbo.stumbled()
-                    leave_tiktok()
-                    if attempt == PREPARE_ATTEMPTS - 1 or not share.recover_link():
-                        raise share.PhoneUploadError("The phone link dropped while TikTok was open; nothing was posted") from exc
+            evidence, post = share.prepare_run(work, app="TikTok", bundles=(TIKTOK_BUNDLE,), store=store,
+                                               release_id=release_id, platform="tiktok")
             if not commit:
                 return {"kind": "ready", "platform": "tiktok", "releaseId": release_id, "cover": evidence["cover"]}
             if not_after is not None and utc_now() > not_after:
                 raise share.PhoneUploadError("The slot's posting window closed during preparation; nothing was posted")
-            composer_ready(live(), data["caption"], screen_image())
             # Record uncertainty before the final tap. A WDA timeout after this
             # point can mean a successful post, so the script cannot replay it.
             store.mark_unconfirmed(release_id, "tiktok", expected_revision=data["revisionHash"])
-            post = composer_ready(live(), data["caption"], screen_image())
             # TikTok uploads after the tap and opens its playing feed, which freezes WDA:
             # shield the link for the upload, read nothing, and leave the feed for the Home Screen.
             with share.busy("TikTok upload", 30, linger=share.upload_linger(data["sizeBytes"])):
-                phone.tap(post.x, post.y)
+                share.note_upload(TIKTOK_BUNDLE, share.upload_linger(data["sizeBytes"]) * 3)
+                share.final_tap(phone, post.x, post.y, "TikTok")
                 try:
                     time.sleep(20)
                     from video_drop.phone import device
-                    release_frozen_app(device.ios_path())
+                    if not phone_owner.taken():
+                        release_frozen_app(device.ios_path())
+                        phone_owner.at_home()
                 except Exception:
                     pass
             return {"kind": "unconfirmed", "platform": "tiktok", "releaseId": release_id,
