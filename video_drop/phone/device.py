@@ -23,6 +23,7 @@ import time
 from pathlib import Path
 
 from . import config
+from .. import win_process
 
 # CREATE_NO_WINDOW exists only on Windows; 0 keeps the same calls importable and testable elsewhere.
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -314,40 +315,21 @@ def _log_file(name: str) -> Path:
 
 
 def _pid_alive(pid: int) -> bool:
-    if sys.platform == "win32":
-        proc = subprocess.run(
-            ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
-            capture_output=True,
-            text=True,
-            creationflags=_NO_WINDOW,
-        )
-        return str(pid) in proc.stdout
-    try:
-        import os
+    """Does one of our go-ios processes still run under this pid?
 
-        os.kill(pid, 0)
-        return True
-    except OSError:
-        return False
+    Pid files outlive a PC restart and Windows hands the number to another program; counting that
+    program as the tunnel would mean the tunnel is never started again."""
+    try:
+        exe = ios_path()
+    except DeviceError:
+        exe = None
+    expected = Path(exe).name.lower() if exe else "ios"
+    return _pid_image(pid).startswith(expected)
 
 
 def _pid_image(pid: int) -> str:
     """Executable name for a live PID, lowercased ('' if dead or unknown)."""
-    if sys.platform == "win32":
-        proc = subprocess.run(
-            ["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"],
-            capture_output=True,
-            text=True,
-            creationflags=_NO_WINDOW,
-        )
-        first = proc.stdout.strip().splitlines()
-        if first and first[0].startswith('"'):
-            return first[0].split('","')[0].strip('"').lower()
-        return ""
-    try:
-        return Path(f"/proc/{pid}/comm").read_text().strip().lower()
-    except OSError:
-        return ""
+    return win_process.image(pid)
 
 
 def _safe_kill(pid: int, expected_prefix: str, tree: bool = True) -> bool:
@@ -366,6 +348,7 @@ def _safe_kill(pid: int, expected_prefix: str, tree: bool = True) -> bool:
         subprocess.run(
             cmd,
             capture_output=True,
+            timeout=15,
             creationflags=_NO_WINDOW,
         )
     else:
@@ -413,11 +396,11 @@ def stop_all(names: tuple[str, ...] = PROCS) -> list[str]:
         try:
             pid = int(pf.read_text().strip())
         except ValueError:
-            pf.unlink()
+            pf.unlink(missing_ok=True)
             continue
         if _safe_kill(pid, expected):
             stopped.append(name)
-        pf.unlink()
+        pf.unlink(missing_ok=True)
     return stopped
 
 
@@ -464,9 +447,10 @@ def _free_port(port: int) -> None:
             ["netstat", "-ano", "-p", "tcp"],
             capture_output=True,
             text=True,
+            timeout=15,
             creationflags=_NO_WINDOW,
         )
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return
     pids = set()
     for line in proc.stdout.splitlines():
@@ -478,16 +462,11 @@ def _free_port(port: int) -> None:
         ):
             pids.add(parts[4])
     for pid in pids:
-        info = subprocess.run(
-            ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
-            capture_output=True,
-            text=True,
-            creationflags=_NO_WINDOW,
-        )
-        if "ios.exe" in info.stdout.lower():
+        if _pid_image(int(pid)) == "ios.exe":
             subprocess.run(
                 ["taskkill", "/F", "/PID", pid],
                 capture_output=True,
+                timeout=15,
                 creationflags=_NO_WINDOW,
             )
 

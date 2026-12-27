@@ -81,6 +81,8 @@ class SetupProbes:
     usb_helper: Callable[[], dict | None] = lambda: None
     # usb_path(): {"found": bool, "chain": [{"instanceId", "name", "class"}]}; None = unreadable.
     usb_path: Callable[[], dict | None] = lambda: None
+    # link_probe.port_report() over the supervisor's event log; None = nothing measured yet.
+    usb_drops: Callable[[], dict | None] = lambda: None
     # link_probe.battery_snapshot(): IOPMPowerSource fields (CurrentCapacity, IsCharging, InstantAmperage,
     # Voltage, Temperature) or {"error": ...}; None = not asked (no phone).
     battery: Callable[[], dict | None] = lambda: None
@@ -415,6 +417,11 @@ def apple_service_item(service: dict | None) -> dict:
                     more="It is the driver Windows needs to see an iPhone.",
                     steps=("Install Apple Devices from the Microsoft Store (or iTunes from apple.com).",
                            "Plug the iPhone in again, unlock it and tap Trust."))
+    if service.get("store"):
+        if service.get("running"):
+            return item("appleService", "ok", title, "Apple Devices (Microsoft Store) is running its iPhone driver.")
+        return item("appleService", "action", title, "Apple Devices is installed, but its iPhone driver does not run.",
+                    "Open the Apple Devices app once.", more="It starts the driver Windows needs to see an iPhone.")
     if not service.get("running"):
         return item("appleService", "action", title, "Apple Mobile Device Service is installed but not running.",
                     "Start Apple Mobile Device Service in Windows Services.",
@@ -452,8 +459,8 @@ def usb_helper_item(helper: dict | None) -> dict:
                         "Run the install command again to update it.", required=False,
                         commands=[USB_HELPER_COMMAND], run_in=USB_HELPER_IN, more=USB_HELPER_MORE, gives=USB_HELPER_GIVES)
         return item("usbHelper", "ok", title,
-                    "Installed. When the iPhone's USB connection stalls, the app restarts Apple's driver and resets "
-                    "the USB port by itself before ever asking for a replug.", required=False, gives=USB_HELPER_GIVES)
+                    "Installed. When the iPhone's USB connection stalls, the app reconnects the USB port by itself "
+                    "before ever asking for a replug.", required=False, gives=USB_HELPER_GIVES)
     partial = str(helper.get("detail") or "")
     if helper.get("script") or helper.get("task"):
         return item("usbHelper", "action", title, f"Installed incompletely ({partial}).", USB_HELPER_FIX, required=False,
@@ -464,78 +471,77 @@ def usb_helper_item(helper: dict | None) -> dict:
                 more=USB_HELPER_MORE, gives=USB_HELPER_GIVES)
 
 
-# Host controllers by PCI vendor/device id: what the phone's USB path ends in and what that means.
-# DEV_43D5 is the AMD 500-series chipset USB 3.1 controller with the documented dropout bug
-# (AGESA 1.2.0.2 era; docs/link-literature.md U1); the CPU's own controller is the usual fix.
+# Names only. What a cable and a port are worth is measured (link_probe.port_report): the same iPhone dropped on
+# a chipset controller and on a CPU controller.
 USB_CONTROLLERS = {
-    ("1022", "43D5"): ("AMD 500-series chipset USB controller", "warn"),
-    ("1022", "43EE"): ("AMD 600-series chipset USB controller", "warn"),
-    ("1022", "149C"): ("AMD CPU USB controller", "ok"),
-    ("1022", "15E0"): ("AMD CPU USB controller", "ok"),
-    ("1022", "15E1"): ("AMD CPU USB controller", "ok"),
-    ("1022", "1639"): ("AMD CPU USB controller", "ok"),
-    ("1022", "161F"): ("AMD CPU USB controller", "ok"),
-    ("8086", None): ("Intel USB controller", "ok"),
+    ("1022", "43D5"): "AMD 500-series chipset USB controller",
+    ("1022", "43EE"): "AMD 600-series chipset USB controller",
+    ("1022", "149C"): "AMD CPU USB controller",
+    ("1022", "15E0"): "AMD CPU USB controller",
+    ("1022", "15E1"): "AMD CPU USB controller",
+    ("1022", "1639"): "AMD CPU USB controller",
+    ("1022", "161F"): "AMD CPU USB controller",
+    ("8086", None): "Intel USB controller",
 }
 USB_HUB_VENDORS = {"2109": "VIA", "0BDA": "Realtek", "05E3": "Genesys", "1A40": "Terminus", "0424": "Microchip",
                    "2188": "CalDigit", "8087": "Intel"}
 PCI_ID = re.compile(r"PCI\\VEN_([0-9A-F]{4})&DEV_([0-9A-F]{4})", re.IGNORECASE)
 USB_ID = re.compile(r"USB\\VID_([0-9A-F]{4})&PID_([0-9A-F]{4})", re.IGNORECASE)
-USB_PATH_FIX = "Plug the iPhone straight into a rear port on the PC, with no hub or dock."
-USB_PATH_MORE = ("Use a port on the PC's own (CPU) USB controller rather than a front-panel port or a dock, with the "
-                 "cable that came with the phone or a USB-A-to-C cable; this row then reads 'CPU USB controller, "
-                 "no hub'.")
+USB_PATH_FIX = "Try another cable first. If the iPhone still vanishes, plug it straight into the PC, with no hub or dock."
+USB_PATH_MORE = ("The app counts how often the iPhone vanished from USB. Change one thing at a time and look at this row "
+                 "again after a day: a good cable and port show no drops.")
 USB_PATH_GIVES = "Fewer dropped connections during long uploads."
-USB_PATH_TITLE = "iPhone on a direct port"
+USB_PATH_TITLE = "iPhone cable and port"
 
 
 def describe_usb_path(path: dict) -> dict:
-    """Pure: the phone's chain (device -> hubs -> root hub -> controller) as names plus a verdict."""
+    """Pure: the phone's chain (device -> hubs -> root hub -> controller) as names."""
     chain = [node for node in path.get("chain", []) if isinstance(node, dict)]
-    hubs, controller, controller_id, verdict = [], "", "", "unknown"
+    hubs, controller, controller_id = [], "", ""
     for node in chain[1:]:
         instance = str(node.get("instanceId") or "")
         pci = PCI_ID.search(instance)
         if pci:
             vendor, device = pci.group(1).upper(), pci.group(2).upper()
             known = USB_CONTROLLERS.get((vendor, device)) or USB_CONTROLLERS.get((vendor, None))
-            controller = f"{known[0] if known else (str(node.get('name') or 'USB controller'))} (DEV_{device})"
+            controller = f"{known or str(node.get('name') or 'USB controller')} (DEV_{device})"
             controller_id = device
-            verdict = known[1] if known else "unknown"
             break
         usb = USB_ID.search(instance)
         if usb and "ROOT_HUB" not in instance.upper():
             vendor = usb.group(1).upper()
             hubs.append(f"{USB_HUB_VENDORS.get(vendor, 'USB')} hub (VID_{vendor})")
-    return {"hubs": hubs, "controller": controller, "controllerId": controller_id, "verdict": verdict}
+    return {"hubs": hubs, "controller": controller, "controllerId": controller_id}
 
 
-def usb_path_item(path: dict | None, phone_ok: bool) -> dict:
-    """Which controller and hubs the iPhone hangs off: the chipset controller and any hub are known drop causes."""
+def usb_path_item(path: dict | None, phone_ok: bool, port: dict | None = None) -> dict:
+    """How often the iPhone vanished from USB, and what it is plugged into. Only the count judges the port."""
+    from . import link_probe
+
     title = USB_PATH_TITLE
+    common = {"required": False, "gives": USB_PATH_GIVES, "more": USB_PATH_MORE}
+    warning = link_probe.port_warning(port)
     if not phone_ok:
-        return item("usbPath", "blocked", title, "Waiting for the iPhone.", "Connect the iPhone first.", required=False, gives=USB_PATH_GIVES, more=USB_PATH_MORE)
+        return item("usbPath", "blocked", title, f"{warning}." if warning else "Waiting for the iPhone.",
+                    "Connect the iPhone first.", **common)
+    described = describe_usb_path(path) if isinstance(path, dict) and path.get("found") else None
+    where = " -> ".join(["iPhone", *described["hubs"], "root hub", described["controller"] or "unknown controller"]) \
+        if described else ""
+    if described:
+        common.update(controller=described["controllerId"], hubs=len(described["hubs"]))
+    if warning:
+        return item("usbPath", "action", title, f"{warning}." + (f" Now: {where}." if where else ""), USB_PATH_FIX,
+                    **common)
+    if port:
+        count = port["losses"]
+        seen = f"{'No' if not count else count} USB drop{'' if count == 1 else 's'} in the last {port['hours']:g} hours"
+        return item("usbPath", "ok", title, f"{seen}{' · ' + where if where else ''}.", **common)
     if not isinstance(path, dict):
-        return item("usbPath", "blocked", title, "Could not read the phone's USB path from Windows.", USB_PATH_FIX,
-                    required=False, gives=USB_PATH_GIVES, more=USB_PATH_MORE)
-    if not path.get("found"):
+        return item("usbPath", "blocked", title, "Could not read the phone's USB path from Windows.", USB_PATH_FIX, **common)
+    if not described:
         return item("usbPath", "blocked", title, "Windows does not list an iPhone USB device right now.",
-                    "Reconnect the iPhone.", required=False, gives=USB_PATH_GIVES, more=USB_PATH_MORE)
-    described = describe_usb_path(path)
-    hops = ["iPhone", *described["hubs"], "root hub", described["controller"] or "unknown controller"]
-    detail = " -> ".join(hops)
-    problems = []
-    if described["verdict"] == "warn":
-        problems.append("this chipset controller is known to drop busy USB devices")
-    if described["hubs"]:
-        count = len(described["hubs"])
-        problems.append(f"the phone goes through {count} hub{'s' if count != 1 else ''}")
-    if problems:
-        return item("usbPath", "action", title, f"{detail} · {'; '.join(problems)}.", USB_PATH_FIX, required=False,
-                    controller=described["controllerId"], hubs=len(described["hubs"]), gives=USB_PATH_GIVES, more=USB_PATH_MORE)
-    note = "CPU USB controller, no hub" if described["verdict"] == "ok" else "no hub; controller not in the known list"
-    return item("usbPath", "ok", title, f"{detail} · {note}.", required=False, controller=described["controllerId"],
-                hubs=0, gives=USB_PATH_GIVES, more=USB_PATH_MORE)
+                    "Reconnect the iPhone.", **common)
+    return item("usbPath", "ok", title, f"{where} · drops are counted once the phone link runs.", **common)
 
 
 def vision_capable(model: dict) -> bool:
@@ -746,7 +752,7 @@ def checklist(probes: SetupProbes) -> dict:
     items = [apple_service_item(probes.apple_service()),
              driver, phone,
              usb_power_item(probes.usb_power()),
-             usb_path_item(probes.usb_path() if phone_ok else None, phone_ok),
+             usb_path_item(probes.usb_path() if phone_ok else None, phone_ok, probes.usb_drops()),
              charging_item(probes.battery() if phone_ok else None, phone_ok),
              usb_helper_item(probes.usb_helper()),
              signature_item(probes.wda_signature() if installed else None, phone_ok, installed, now=probes.now()),
@@ -917,9 +923,13 @@ APPLE_SERVICE = "Apple Mobile Device Service"
 
 
 def apple_service() -> dict | None:
-    """Read-only: is Apple's USB service installed and running (``sc query``)."""
+    """Read-only: is Apple's USB program installed and running, as the Windows service or the Store version."""
     if os.name != "nt":
         return None
+    from . import apple_usb
+
+    if not apple_usb.has_service() and apple_usb.store_version():
+        return {"installed": True, "running": apple_usb.running(), "store": True}
     try:
         completed = subprocess.run(["sc", "query", APPLE_SERVICE], capture_output=True, text=True, timeout=10,
                                    creationflags=NO_WINDOW)
@@ -1017,6 +1027,7 @@ def local_probes(state: Path, watch: Callable[[], dict], inspection: Callable[[]
         apple_service=apple_service,
         usb_helper=usb_helper_status,
         usb_path=usb_path,
+        usb_drops=lambda: usb_drops(state),
         battery=battery_probe,
         screen_text=screen_text_probe,
     )
@@ -1029,6 +1040,13 @@ def screen_text_probe() -> dict | None:
         return ocr.probe()
     except Exception:  # a diagnostics row must never take the checklist down
         return None
+
+
+def usb_drops(state: Path) -> dict | None:
+    from . import link_probe, link_supervisor
+
+    events = link_probe.recent_events(state / link_supervisor.EVENTS_FILE)
+    return link_probe.port_report(events) if events else None
 
 
 def battery_probe() -> dict | None:

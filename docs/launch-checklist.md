@@ -64,7 +64,6 @@ same commit that changes the fact.
 - English app labels only. YouTube's hidden details rows are read with Windows' built-in OCR
   engine (Windows.Media.Ocr, offline), which needs an English OCR language pack (installed
   with English Windows).
-- Plug the iPhone into a USB port on the CPU's own controller (usually the rear I/O
-  ports nearest the CPU), not an AMD chipset port; the checklist's **iPhone USB path**
-  row warns about the chipset controller.
+- Plug the iPhone straight into the PC, with no hub. The checklist's **iPhone cable and
+  port** row counts how often the iPhone vanished from USB in the last day.
 - TikTok is never posted at the slot: in Schedule mode, post it yourself or press Post now on TikTok.

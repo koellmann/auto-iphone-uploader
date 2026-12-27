@@ -66,9 +66,8 @@ dead route alone for five minutes before one daemon restart, and reports
 `needs-replug` when nothing else helps. When WDA and lockdown both stop
 answering while Windows still lists the phone (a USB *pipe stall*,
 `video_drop/pipe_stall.py`), it skips the Home press and walks a recovery
-ladder instead: wait 30 s, restart Apple Mobile Device Service, restart the
-iPhone's USB device node, each verified by lockdown answering again, and only
-then `needs-replug`. The two privileged steps go through the USB
+ladder instead: ask for the unlock and wait 30 s, reconnect the iPhone's USB
+port once, and only then `needs-replug`. The reconnect goes through the USB
 recovery helper ([usb-recovery-helper.md](usb-recovery-helper.md)). Status is in `.state/link-status.json`
 (the editor's Phone panel reads it through `/api/link`), every decision in
 `.state/link-events.jsonl`. Runners call `phone_link.wait_ready()` before the
