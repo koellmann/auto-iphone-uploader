@@ -59,15 +59,20 @@ verified the same way: lockdown answering again ends the ladder, whatever the
 helper reported. Each step's seconds and outcome are recorded and written to
 `.state/link-events.jsonl` (`ladder` field) and `link-status.json`
 (`lastStall`), which is also the measurement the root-cause work asked for:
-whether an AMDS restart or a device-node restart recovers a real stall, and
-after how long.
+whether a port reconnect recovers a real stall, and after how long.
 
 | Step | State (`link-status.json`) | Message | Bound |
 | --- | --- | --- | --- |
-| (a) wait | `pipe-stall` | "…stopped answering while it stays plugged in. Waiting a moment in case it clears by itself…" | `stall_wait` 30 s (×3 while busy) |
-| (b) restart Apple Mobile Device Service | `pipe-stall-service` | "…restarting Apple's USB service…" | helper call, then `stall_verify` 45 s for lockdown |
-| (c) restart the iPhone's USB device node | `pipe-stall-usb` | "…resetting the phone's USB port (like a replug, without touching the cable)…" | helper call, then `stall_usb_verify` 60 s; the phone briefly leaving the bus during this step is expected, not a replug |
-| (d) replug | `needs-replug` | "Unplug and replug the phone…" plus, when the helper is missing, how to install it | until lockdown answers or the phone leaves the bus |
+| (a) wait | `pipe-stall` | "…stopped answering while it stays plugged in. Unlock the iPhone; waiting a moment in case it clears…" | `stall_wait` 30 s (×3 while busy) |
+| (b) reconnect the iPhone's USB port, once | `pipe-stall-usb` | "…resetting the phone's USB port (like a replug, without touching the cable)…" | helper call, then `stall_usb_verify` 60 s; the phone briefly leaving the bus during this step is expected, not a replug |
+| (c) replug | `needs-replug` | "Unplug and replug the phone…" plus, when the helper is missing or out of date, how to install it | until lockdown answers or the phone leaves the bus |
+
+Apple's USB program is not restarted in this ladder: the phone is still listed,
+and every restart in that state made it disappear. It is restarted at most once
+per loss, only when Windows has the phone and Apple's program does not list it,
+and only after the unlock was asked for and waited for
+(docs/phone-link-reliability.md). A port reconnect is spent once per loss too,
+whichever path used it; a driver that answers again ends the loss.
 
 On recovery the supervisor restarts the port forwards (they were bound to the
 stalled connection), gives the go-ios daemon its full grace to relist the
@@ -77,20 +82,20 @@ when lockdown answers or the phone is unplugged. A helper that refuses or
 fails a step moves the ladder on immediately; a helper that gives no reply in
 time leaves the verdict to lockdown.
 
-Observe-only supervisors (`--observe`) log `would restart_apple_service` and
-walk the same timings without calling the helper.
+Observe-only supervisors (`--observe`) log `would reset_port` and walk the same
+timings without calling the helper.
 
 Related published behaviour the ladder respects: go-ios's
 tunnel manager does not notice a dead-but-listed tunnel by itself (#765), so
 the supervisor probes lockdown rather than waiting for the daemon; iOS 26.2+
 keeps one RSD peer per host and evicts the other (pymobiledevice3 #1994), so
-nothing here ever starts a second dialer beside the daemon; and the AMD
-chipset controller's dropout class (U1) is exactly what step (c) measures — a
-node restart may or may not recover it, and the ladder log will say which.
+nothing here ever starts a second dialer beside the daemon.
 
 ## 3. The helper
 
-Steps (b) and (c) need administrator rights. The app never runs elevated, so
+Reconnecting the port, restarting Apple's Windows service (the Microsoft Store
+version has none and needs no rights) and switching on a disabled iPhone need
+administrator rights. The app never runs elevated, so
 they run inside a **scheduled task that runs as SYSTEM, on demand only**,
 registered once by the installer with the user's consent through UAC:
 
@@ -132,8 +137,13 @@ in the app and in `python -m video_drop.setup_report`.
 
 The two commands, as implemented:
 
-* `restart-apple-service`: `Stop-Service 'Apple Mobile Device Service' -Force -NoWait`, wait up to 20 s; if the service will not stop (a wedged device thread does not honour the stop), `taskkill /F /IM AppleMobileDeviceService.exe` (fixed image name); `Start-Service`; wait up to 20 s for Running.
-* `restart-usb-device`: `Get-PnpDevice -PresentOnly` filtered to `USB\VID_05AC&PID_12A8\*` without `&MI_` (the iPhone's composite parent node, every present one), then `pnputil /restart-device "<that instance id>"`; on a non-zero exit (pre-2004 Windows) `Disable-PnpDevice` + `Enable-PnpDevice` on the same id.
+* Both first look for an iPhone that is disabled in Windows (problem code 22) and enable it, with checks, up to five times. Neither ever disables a device.
+* `restart-apple-service`: when an iPhone was disabled, enabling it is the whole repair. Otherwise `Stop-Service 'Apple Mobile Device Service' -Force -NoWait`, wait up to 20 s; if the service will not stop (a wedged device thread does not honour the stop), `taskkill /F /IM AppleMobileDeviceService.exe` (fixed image name); `Start-Service`; wait up to 20 s for Running.
+* `restart-usb-device`: `Get-PnpDevice -PresentOnly` filtered to `USB\VID_05AC&PID_12A8\*` without `&MI_` (the iPhone's composite parent node, every present one), then the hub's own "cycle port" request (`IOCTL_USB_HUB_CYCLE_PORT`) for the port Windows reports for that node: the same as pulling the cable for a moment. Apple's program keeps running. When the hub refuses, the step fails and the ladder asks for the replug; there is no other reset behind it.
+
+The supervisor asks only a helper of its own version (4) for a port reconnect,
+because older ones also ended Apple's program. An older one may still switch a
+disabled iPhone on.
 
 ### Why PowerShell, not Python under pythonw
 
@@ -170,8 +180,8 @@ The installer refuses to install over a junction or symlink at any path it
 writes and rewrites the ACLs and owner on every run, so a folder pre-created
 by a user before installation ends up locked the same way.
 
-**No arbitrary device control.** The only device-touching command restarts
-the nodes Windows itself enumerates under `USB\VID_05AC&PID_12A8\` — Apple
+**No arbitrary device control.** The only device-touching commands enable, or
+reconnect the hub port of, the nodes Windows itself enumerates under `USB\VID_05AC&PID_12A8\` — Apple
 iPhones. The instance id never comes from the request. There is no way to name
 another device, another service, another image name or another switch. The
 only service touched is `Apple Mobile Device Service` by literal name.
@@ -221,19 +231,17 @@ the supervisor writes what it asked for and what came back to
 
 ## 6. Setup rows
 
-* **USB recovery helper installed** (required): script + task present.
-* **iPhone USB path** (advice, never blocks): walks `DEVPKEY_Device_Parent`
-  from the iPhone's USB node up to its PCI controller, read-only. The AMD
-  500-series chipset controller (`DEV_43D5`, the documented dropout
-  controller) or any hub in the chain (e.g. a VIA `VID_2109` hub) turns the row
-  into "plug the iPhone straight into a rear port on the PC's own (CPU) USB
-  controller (`DEV_149C` here), no hub". A CPU controller with no hub reads ok.
+* **USB recovery helper** (recommended): script + task present, current version.
+* **iPhone cable and port** (advice, never blocks): counts how often the
+  iPhone vanished from USB in the last 24 hours, from the supervisor's own log.
+  Only that count judges the port. For context it walks `DEVPKEY_Device_Parent`
+  from the iPhone's USB node up to its PCI controller, read-only, and names
+  the hubs and the controller.
 
 ## 7. What is still unmeasured
 
-The ladder has not yet run on a real stall (the phone was unplugged while this
-was built). The first real stall will say, in `link-events.jsonl`, which step
-brought lockdown back and after how many seconds — or that none did. Until
-then `stall_wait`, `stall_verify` and `stall_usb_verify` are bounds chosen
-from how long each step takes on a healthy PC, not tuned values, and the
+No port reconnect has met a real stall yet. The first one will say, in
+`link-events.jsonl`, whether it brought lockdown back and after how many
+seconds. Until then `stall_wait` and `stall_usb_verify` are bounds chosen from
+how long each step takes on a healthy PC, not tuned values, and the
 video-surface thresholds are bootstrap numbers.
