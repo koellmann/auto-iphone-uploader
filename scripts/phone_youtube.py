@@ -1025,7 +1025,18 @@ def upload_finished(lines: list[str]) -> bool:
     return any(" ".join(line.split()).casefold().startswith(UPLOADED_WORDS) for line in lines)
 
 
-def wait_for_upload(size_bytes: int, *, clock=time.monotonic, sleep=time.sleep, read=None) -> bool:
+def published_tile(title: str) -> bool:
+    """This Short's tile on the channel page YouTube opens after the final tap. A finished one is
+    named "<title>, No views - play Short"; until then the tile carries an arrow and no views."""
+    if not title or not pixels_only() or phone.video_in_front():
+        return False
+    for _, label in phone.names_and_labels('**/XCUIElementTypeAny[`label ENDSWITH "play Short"`]'):
+        if label.startswith(title + ", ") and re.fullmatch(r"\S+(?: \S+)? views? - play Short", label[len(title) + 2:]):
+            return True
+    return False
+
+
+def wait_for_upload(size_bytes: int, *, title: str = "", clock=time.monotonic, sleep=time.sleep, read=None) -> bool:
     """Keep YouTube in front after the final tap until it shows the upload finished.
 
     If the run moves on to Instagram right after the tap, iOS pauses
@@ -1036,9 +1047,13 @@ def wait_for_upload(size_bytes: int, *, clock=time.monotonic, sleep=time.sleep, 
     from video_drop import ocr as _ocr
     read = read or (lambda: [line.text for line in _ocr.read_png(screen_pixels())])
     deadline = clock() + upload_linger(size_bytes) * 1.5
+    seen = 0
     while clock() < deadline:
         try:
             if upload_finished(read()):
+                return True
+            seen = seen + 1 if published_tile(title) else 0
+            if seen >= 2:
                 return True
         except Exception:  # a missed read never ends the wait early
             pass
@@ -1296,7 +1311,7 @@ def submit_upload(button: dict, data: dict) -> bool:
             note_upload(YOUTUBE_BUNDLE, linger * 3)
             final_tap(phone, button["x"], button["y"], "YouTube")
             repair.composer_closed(YOUTUBE_BUNDLE)
-            uploaded = wait_for_upload(data.get("sizeBytes", 0))
+            uploaded = wait_for_upload(data.get("sizeBytes", 0), title=data.get("title", ""))
             if uploaded:
                 clear_upload(YOUTUBE_BUNDLE)
             return uploaded
