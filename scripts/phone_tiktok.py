@@ -21,10 +21,8 @@ Every other control comes from the live tree. Because the Next point is inside
 the Post button of the screen that follows, TikTok is force-quit before each
 try (no stale composer can be showing) and Next is tapped once in each.
 
-The account is read from TikTok's own profile, by pixels only. A URL opens the profile
-without the feed that plays on a cold start; the Profile tab is the second way there, and a
-driver that freezes on that tap does not matter: the profile is read over USB, and TikTok is
-closed over USB before the driver is asked anything again.
+The account is proven on its own profile page, opened by its link and read by pixels only: the
+link skips the feed that plays on a cold start and freezes the driver.
 
 The cover must be the video's first frame, compared against a screenshot that
 is kept as evidence; otherwise the run stops. A final tap is recorded as
@@ -41,7 +39,6 @@ import re
 import subprocess
 import sys
 import time
-from contextlib import nullcontext
 from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
@@ -72,6 +69,8 @@ SHEET_SETTLE = 6.0
 EDITOR_SETTLE = 10.0
 # Recorded post screen vs its source: first frame 2.7; frames 1-10 s into the same clip 10.5-13.8.
 COVER_LIMIT = 8.0
+# The cover editor's marker stands at 41 pt on the first frame and moves about 10 pt a second in a 30 s clip.
+COVER_START = 43.0
 # Keyboard-up Post pill: 56 pt wide, 16 pt from the trailing edge.
 POST_PILL_WIDTH = 56.0
 POST_PILL_INSET = 16.0
@@ -106,10 +105,10 @@ def release_input(store: Store, release_id: int) -> dict:
 
 
 def cover_reference(frame: Image.Image) -> Image.Image:
-    """The source's first frame, shrunk once for repeated crops; flat frames cannot prove a cover."""
+    """The source's first frame, shrunk once for repeated crops; a blank frame cannot prove a cover."""
     frame = frame.convert("RGB")
     frame = frame.resize((360, max(1, round(360 * frame.height / frame.width))))
-    if min(ImageStat.Stat(frame).stddev) < 20:
+    if min(ImageStat.Stat(frame).stddev) < 5:
         raise share.PhoneUploadError("The first frame has too little detail to verify TikTok's cover; nothing was posted")
     return frame
 
@@ -200,6 +199,16 @@ def one(snapshot: Snapshot, label: str, kind: str) -> Element:
     return element
 
 
+def cover_top(snapshot: Snapshot) -> Element:
+    """What marks the top of the cover card: "Preview" inside it, or, since TikTok moved that word to
+    the page's header, the card's own edge. The card is 3:4 and reaches 8 points past "Edit cover"."""
+    edit = one(snapshot, "Edit cover", "Button")
+    if any(e.type == "StaticText" and e.label == "Preview" for e in snapshot.elements):
+        return one(snapshot, "Preview", "StaticText")
+    width = edit.width + 16
+    return Element("Other", "Cover", "Cover", "", edit.left, edit.top + edit.height + 8 - width * 4 / 3, edit.width, 0.0)
+
+
 def composer_ready(snapshot: Snapshot, caption: str, screenshot: Image.Image | None = None) -> Element:
     """The post screen with exactly the approved caption and one reachable Post button."""
     if snapshot.app != TIKTOK_BUNDLE:
@@ -214,7 +223,7 @@ def composer_ready(snapshot: Snapshot, caption: str, screenshot: Image.Image | N
 def live() -> Snapshot:
     layout = share.layout()
     return Snapshot(layout.width, layout.height,
-                    share.still_named((DESCRIPTION, "Edit cover", "Preview", "Post", "Back", "space"),
+                    share.still_named((DESCRIPTION, "Edit cover", "Preview", "Post", "Back", "(publishPageBackButton)", "space"),
                                       0.0, driver=phone) if share.pixels_only()
                     else elements_from_tree(phone.ui_tree()),
                     app=str(phone.current_app().get("bundleId", "")))
@@ -255,7 +264,6 @@ def wait_for_post_screen(timeout: float = 30) -> Snapshot:
                 try:
                     one(snapshot, DESCRIPTION, "TextView")
                     one(snapshot, "Edit cover", "Button")
-                    one(snapshot, "Preview", "StaticText")
                     return snapshot
                 except share.PhoneUploadError:
                     pass
@@ -266,135 +274,80 @@ def wait_for_post_screen(timeout: float = 30) -> Snapshot:
         time.sleep(1)
 
 
+def cover_marker(screenshot: Image.Image, layout: PhoneLayout) -> tuple[float, float]:
+    """The middle of the red frame on the cover editor's film strip, in points."""
+    rgb = screenshot.convert("RGB")
+    sx, sy = rgb.width / layout.width, rgb.height / layout.height
+    left, top = layout.reference_point(14.0, 750.0)
+    right, bottom = layout.reference_point(362.0, 820.0)
+    red = [(x, y) for y in range(round(top * sy), round(bottom * sy), 2)
+           for x in range(round(left * sx), round(right * sx), 2)
+           for r, g, b in [rgb.getpixel((x, y))] if r > 235 and 20 < g < 75 and 55 < b < 115]
+    xs, ys = [x for x, _ in red], [y for _, y in red]
+    if len(red) < 100 or not 25 <= (max(xs) - min(xs)) / sx <= 60:
+        raise share.PhoneUploadError("TikTok's cover editor shows no frame marker; nothing was posted")
+    return (min(xs) + max(xs)) / 2 / sx, (min(ys) + max(ys)) / 2 / sy
+
+
+def choose_first_frame(edit_cover: Element) -> Snapshot:
+    """TikTok picks a cover from about two seconds in; drag its marker to the start and save."""
+    phone.tap(edit_cover.x, edit_cover.y)
+    deadline = time.monotonic() + 15
+    while True:
+        rows = {row["text"].strip(): row for row in share.pixel_rows()}
+        if "Save" in rows and "Cancel" in rows:
+            break
+        if time.monotonic() >= deadline:
+            raise share.PhoneUploadError("TikTok's cover editor did not open; nothing was posted")
+        time.sleep(1)
+    layout = share.layout()
+    x, y = cover_marker(screen_image(), layout)
+    phone.swipe(x, y, layout.reference_point(8.0, 784.0)[0], y, 0.8)
+    time.sleep(1.5)
+    # Frames of a dark clip look alike to cover_match, so the marker itself has to stand at the start.
+    if cover_marker(screen_image(), layout)[0] > layout.reference_point(COVER_START, 784.0)[0]:
+        raise share.PhoneUploadError("TikTok's cover marker did not reach the first frame; nothing was posted")
+    phone.tap(rows["Save"]["x"], rows["Save"]["y"])
+    time.sleep(2)
+    return wait_for_post_screen()
+
+
 def evidence_stem(evidence_dir: Path, release_id: int) -> Path:
     evidence_dir.mkdir(parents=True, exist_ok=True)
     return evidence_dir / f"tiktok-{release_id}-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')}"
 
 
 def profile_account(rows: list[dict], height: float) -> str | None:
-    """The one @handle in the upper half of TikTok's own profile, proven by its "Edit" control."""
-    texts = [row["text"].strip().casefold() for row in rows]
-    if not any(text.startswith("edit") for text in texts):
+    """The one @handle in the upper half of a TikTok profile, when the page is the signed-in
+    account's own: only that one offers "TikTok Studio"."""
+    if not any("tiktok studio" in row["text"].casefold() for row in rows):
         return None
     handles = {match.group(0).casefold() for row in rows if row["y"] < height / 2
                for match in [share.HANDLE.search(row["text"])] if match}
     return handles.pop() if len(handles) == 1 else None
 
 
-def wait_for_profile(timeout: float = 15) -> str:
-    deadline = time.monotonic() + timeout
-    while True:
-        rows = share.pixel_rows()
-        handle = profile_account(rows, share.layout().height)
-        if handle:
-            return handle
-        if time.monotonic() >= deadline:
-            raise share.PhoneUploadError("TikTok's profile shows no single account name; nothing was posted. "
-                                         f"The screen shows {[row['text'] for row in rows][:12]}")
-        time.sleep(1)
+def ensure_tiktok_account(expected: str) -> None:
+    """TikTok posts to whichever account is active, so prove it before anything is opened there.
 
-
-# Ways to TikTok's own profile that never show the feed. TikTok documents none of them: whichever
-# one shows the profile on this phone is remembered and used first from then on.
-PROFILE_URLS = ("snssdk1233://user/profile", "tiktok://user/profile")
-PROFILE_ROUTE = "tiktok-profile-route.json"
-PROFILE_URL_MISSES = 2
-
-
-def profile_route() -> dict:
-    try:
-        return json.loads((Path(failure_capture.CURRENT["state"]) / PROFILE_ROUTE).read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
-        return {}
-
-
-def keep_profile_route(route: dict) -> None:
-    if failure_capture.CURRENT["state"] is not None:
-        (Path(failure_capture.CURRENT["state"]) / PROFILE_ROUTE).write_text(json.dumps(route), encoding="utf-8")
-
-
-def profile_by_url() -> str | None:
-    """The active account from the profile a URL opens, or None when no URL leads there.
-
-    Only the owner's own profile has the "Edit" control profile_account() asks for, so opening
-    another account's page or the feed never proves anything."""
-    route = profile_route()
-    if not share.pixels_only() or not route.get("url") and route.get("misses", 0) >= PROFILE_URL_MISSES:
-        return None
-    for url in dict.fromkeys(([route["url"]] if route.get("url") else []) + list(PROFILE_URLS)):
-        leave_tiktok()
-        try:
-            phone.open_url(url)
-        except share.WDAError as exc:
-            if repair.cause(exc) == "link" and not share.recover_link():
-                raise
-            continue
-        phone.note_front_app(TIKTOK_BUNDLE)
-        try:
-            handle = wait_for_profile(8)
-        except share.PhoneUploadError:
-            continue
-        keep_profile_route({"url": url})
-        return handle
-    keep_profile_route({"misses": route.get("misses", 0) + 1})
-    return None
-
-
-def tap_profile_tab(tab: dict) -> None:
-    """Tap Profile over the playing feed without waiting for the app to go idle, which it never does.
-    A driver that freezes here has usually landed the tap: the profile is then read over USB."""
-    try:
-        with getattr(phone, "media_profile", nullcontext)():
-            phone.tap(tab["x"], tab["y"])
-    except share.WDAError as exc:
-        share.stage(f"tiktok_profile_tap: {type(exc).__name__}")
-
-
-def open_profile() -> str:
-    """TikTok's own profile, reached and read from pixels: it cold-starts into a playing feed."""
-    if handle := profile_by_url():
-        return handle
+    The profile is opened by its link: TikTok's normal start plays the feed, which freezes the
+    driver. Another account's page has no "TikTok Studio" and stops the run."""
+    share.stage("tiktok_account")
+    expected = "@" + expected.lstrip("@").casefold()
+    phone.press_home()
     phone.close_app(TIKTOK_BUNDLE)
-    try:
-        phone.open_app(TIKTOK_BUNDLE, wait_seconds=3)
-    except VideoSurfaceError:
-        pass
+    time.sleep(0.6)
+    phone.open_url("https://www.tiktok.com/" + expected)
     phone.note_front_app(TIKTOK_BUNDLE)
     deadline = time.monotonic() + 20
     while True:
-        tabs = [row for row in share.pixel_rows()
-                if row["text"].strip().casefold() == "profile" and share.layout().relative_band(row, top=0.85)]
-        if len(tabs) == 1:
-            tap_profile_tab(tabs[0])
-            return wait_for_profile()
+        rows = share.pixel_rows()
+        if profile_account(rows, share.layout().height) == expected:
+            return
         if time.monotonic() >= deadline:
-            raise share.PhoneUploadError("TikTok's Profile tab did not appear; nothing was posted")
+            raise share.NeedsOwner(f"TikTok is not signed in to {expected}; switch to that account on the phone. "
+                                   f"Nothing was posted. The screen shows {[row['text'] for row in rows][:14]}", look_again=True)
         time.sleep(1)
-
-
-def ensure_tiktok_account(expected: str) -> None:
-    """TikTok posts to whichever account is active, so prove it, and switch when another one is."""
-    share.stage("tiktok_account")
-    expected = "@" + expected.lstrip("@").casefold()
-    if open_profile() == expected:
-        return
-    layout = share.layout()
-    header = [row for row in share.pixel_rows() if row["y"] < 0.12 * layout.height
-              and abs(row["x"] - layout.width / 2) < layout.width / 4]
-    if not header:
-        raise share.PhoneUploadError("TikTok's account switcher was not found; nothing was posted")
-    title = max(header, key=lambda row: row["y"])
-    phone.tap(title["x"], title["y"])
-    time.sleep(2)
-    options = [row for row in share.pixel_rows() if row["y"] > 0.3 * layout.height
-               and row["text"].strip().split(" ")[0].lstrip("@").casefold() == expected[1:]]
-    if len(options) != 1:
-        raise share.NeedsOwner(f"TikTok's account switcher shows {len(options)} rows for {expected}; "
-                               "sign that account in on the phone. Nothing was posted", look_again=True)
-    phone.tap(options[0]["x"], options[0]["y"])
-    time.sleep(4)
-    if (actual := open_profile()) != expected:
-        raise share.PhoneUploadError(f"TikTok shows {actual}, not {expected}; nothing was posted")
 
 
 def open_share_sheet(data: dict) -> None:
@@ -439,15 +392,16 @@ def compose(data: dict, frame: Image.Image, evidence_dir: Path) -> dict:
 
     # Cover gate: first frame, proven from a stored screenshot, before any text or final tap.
     # The post screen keeps the clip playing, which wedges WDA's screenshot; go-ios pixels do not queue behind it.
-    png = share.screen_pixels()
     stem = evidence_stem(evidence_dir, data["releaseId"])
+    share.stage("tiktok_cover")
+    snapshot = choose_first_frame(one(snapshot, "Edit cover", "Button"))
+    png = share.screen_pixels()
     stem.with_name(stem.name + "-cover.png").write_bytes(png)
     with Image.open(BytesIO(png)) as screenshot:
         if abs(screenshot.width / screenshot.height - layout.width / layout.height) > 0.01:
             raise share.PhoneUploadError("TikTok screenshot does not match the iPhone screen; nothing was posted")
         try:
-            match = cover_match(screenshot, frame, one(snapshot, "Preview", "StaticText"),
-                                one(snapshot, "Edit cover", "Button"), layout)
+            match = cover_match(screenshot, frame, cover_top(snapshot), one(snapshot, "Edit cover", "Button"), layout)
         except ValueError as exc:
             raise share.PhoneUploadError(f"{exc}; nothing was posted") from exc
     record = {"releaseId": data["releaseId"], "platform": "tiktok", "revisionHash": data["revisionHash"],

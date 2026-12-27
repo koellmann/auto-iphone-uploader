@@ -74,7 +74,7 @@ def _check_write(path) -> None:
         return
     text = os.path.normcase(os.path.realpath(os.fsdecode(path).removeprefix("\\\\?\\")))
     if text.startswith(WRITABLE) or "__pycache__" in text or re.split(r"[\\/]", text)[-1] in ("nul", "null") or \
-            text + os.sep in WRITABLE:
+            text + os.sep in WRITABLE or "\\$extend\\$deleted\\" in text:  # Windows: a file another test run is deleting
         return
     refuse(f"write {text}")
 
