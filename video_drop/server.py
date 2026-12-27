@@ -26,6 +26,8 @@ from .watch import WatchFolder, complete_video, eligible
 from .runtime_identity import source_fingerprint
 from .phone_space import ensure_room, free_bytes
 from . import localsend, phone_files, phone_library, taught_taps, usb_copy
+from . import direct
+from .direct import status as direct_status
 from . import cloud_sync, edits_cleanup, link_supervisor, phone_link, phone_lock, receipt_sweep, release_run, setup_check, timezones
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -187,6 +189,8 @@ def setup_status(*, complete: bool = False) -> dict:
     result = setup_check.checklist(replace(probes, wda_signature=lambda: remember_signature(read_signature())))
     if complete and not result["ready"]:
         raise ValueError("Finish the remaining setup steps first")
+    if not TEST_MODE:
+        result["items"] += direct_status.setup_items(STATE)
     with Store(STATE / "video-drop.sqlite") as store:
         result["completedAt"] = store.complete_setup() if complete else store.setup_completed_at()
     return result
@@ -319,7 +323,8 @@ def post_now_blockers(release: dict, platform: str) -> list[str]:
     """Approved destinations that Post now must finish first, in the owner's order."""
     return [d["platform"] for d in release["destinations"]
             if d["platform"] in POST_NOW_ORDER[:POST_NOW_ORDER.index(platform)]
-            and d["revision_hash"] and d["status"] == "pending"]
+            and d["revision_hash"] and d["status"] == "pending"
+            and d["platform"] not in release.get("directPlatforms", ())]
 
 
 def checked_apps(platform: str) -> str:
@@ -435,6 +440,8 @@ def queue_phone_post(release_id: int, platform: str, *, slot: SlotPost | None = 
                 raise ValueError(refusal)
     if TEST_MODE:
         raise ValueError("Posting is disabled in this test session")
+    if (uploads := direct.start(STATE, release_id, "post_now", only=platform)) is not None:
+        return uploads
     if platform not in {"youtube", "instagram", "tiktok", "threads"}:
         raise ValueError("This native phone posting path is not connected")
     # The worker reads the same clock after this call returns, so capture it now.
@@ -554,6 +561,8 @@ def queue_release_run(release_id: int, mode: str) -> dict:
     if TEST_MODE:
         raise ValueError("Posting is disabled in this test session" if mode == "post_now"
                          else "Scheduling is disabled in this test session")
+    if (uploads := direct.start(STATE, release_id, mode)) is not None:
+        return uploads
     with PHONE_ACTION_LOCK:
         if PHONE_ACTION_RUNNING:
             raise PhoneBusy("A phone action is already running; wait for it to finish")
@@ -577,8 +586,9 @@ def queue_release_run(release_id: int, mode: str) -> dict:
                 ensure_phone_room(release)
                 for platform in platforms:
                     check_inputs(store, release_id, platform, mode)
+                direct.enqueue(store, release, release["directPlatforms"])
         steps = [{"platform": row["platform"], "state": row["state"], "message": row["note"],
-                  **({"via": row["via"]} if "via" in row else {})} for row in rows]
+                  **({"via": row["via"]} if "via" in row else {})} for row in rows if not row.get("direct")]
         if not steps:
             raise ValueError("Confirm at least one app's details first. Nothing was posted.")
         result = {"status": "running", "kind": "run", "mode": mode, "releaseId": release_id,
@@ -1668,6 +1678,7 @@ def main() -> None:
                                    name="video-drop-slot-posts", daemon=True)
     slot_thread.start()
     if not TEST_MODE:
+        threading.Thread(target=direct.loop, args=(STATE, slot_stop), name="video-drop-direct", daemon=True).start()
         try:
             # One detached process owns the phone link for every script and every server restart.
             started = link_supervisor.ensure_running(STATE)
