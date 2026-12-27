@@ -56,7 +56,8 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
-from video_drop import TUNNEL_API_PORT
+from video_drop import TUNNEL_API_PORT, link_probe, win_process
+from video_drop.link_probe import BLINK_DETAIL, RETURN_DETAIL
 
 ROOT = Path(__file__).resolve().parent.parent
 WDA_STATUS = "http://127.0.0.1:8100/status"
@@ -72,7 +73,14 @@ REQUEST_FILE = "link-request"
 PID_FILE = "link-supervisor.pid"
 # Held (OS file lock) by the one running supervisor for its whole life.
 LOCK_FILE = "link-supervisor.lock"
+LONG_REQUEST_FILE = "long-request"  # beside the driver's files: when the driver client expects its answer
 LOG_DIR = "link-logs"
+# A ready link is written down again every few seconds; an older "ready" is a supervisor that hangs.
+STATUS_STALE = 60.0
+# The longest honest step (mounting the developer image) is bounded at 180s.
+HANG_SECONDS = 300.0
+TICK_FAILURES = 12  # in a row; then a fresh process takes over
+HEALTH_EVERY = 300.0
 
 
 def state_dir() -> Path:
@@ -103,6 +111,13 @@ class Observation:
     pipe: str | None = None
     helper_available: bool = False  # the USB recovery helper (usb_helper) is installed on this PC
     on_bus: bool | None = None  # Windows still has the phone's USB node (only probed while device_present is False)
+    disabled: bool = False  # the phone's USB node is switched off in Windows (Device Manager)
+    # Apple's number for this USB attachment. It goes up on every reconnect, so a changed number names a drop
+    # that came and went between two looks.
+    device_id: int | None = None
+    direct: bool = False  # the driver answered over Apple's connection while the port forward did not
+    runner_phase: str = ""  # from the runner's log: "waiting" (iOS holds it back), "running", "" (cannot tell)
+    user_restart: bool = False  # Apple's program is the Store version, which this user may restart
 
 
 # What a dead runner's last error means for the person holding the phone.
@@ -116,6 +131,17 @@ RUNNER_HINTS = (
                           "your Apple ID > Trust"),
 )
 
+# What only a person can do, as one word for a waiting caller. "" means the link comes back by itself.
+NEEDS_PLUG, NEEDS_UNLOCK, NEEDS_TRUST, NEEDS_SIGNING = "plug-in", "unlock", "trust", "sign"
+NEEDS_CABLE, NEEDS_ENABLE = "replug", "enable"
+RUNNER_NEEDS = (("enabling automation mode", NEEDS_UNLOCK), ("DeviceLocked", NEEDS_UNLOCK),
+                ("expired", NEEDS_SIGNING), ("could not get pid", NEEDS_TRUST))
+
+
+def runner_needs(error: str) -> str:
+    lowered = error.lower()
+    return next((need for needle, need in RUNNER_NEEDS if needle.lower() in lowered), "")
+
 
 def runner_hint(error: str) -> str:
     lowered = error.lower()
@@ -128,13 +154,16 @@ def runner_hint(error: str) -> str:
 @dataclass(frozen=True)
 class Policy:
     # Seconds a phone may stay on the bus without Apple's USB program listing it, before each restart of it.
-    lost_waits: tuple[float, ...] = (12.0, 45.0)
+    lost_waits: tuple[float, ...] = (12.0, 45.0, 600.0, 1800.0)
+    enable_interval: float = 35.0  # the USB helper takes one request every 30s
     # iOS kills the WDA runner ~39s after a video surface wedges it (10:47:40 ->
     # 10:48:18 and 11:24:32 -> 11:25:11, tunnel healthy both times).
     # The Home press has to land well inside that, so the tick is short, WDA is
     # probed first, and two silent probes (~10s) are enough. SideTap's viewer
     # gates at 45s, which is too late.
     tick: float = 5.0
+    # While the link is coming back every look is cheap and every second is a second a post waits.
+    fast_tick: float = 1.0
     # False when somebody else owns the tunnel daemon (an admin-terminal kernel
     # `ios tunnel start`, or pymobiledevice3's tunneld): the supervisor then reads
     # it, adopts it, and never starts, refreshes or kills it. A dead external
@@ -149,9 +178,23 @@ class Policy:
     route_dead_grace: float = 300.0
     wedged_ticks: int = 2  # consecutive silent probes before pressing Home (~10s)
     busy_multiplier: int = 3  # route/entry thresholds are this much longer while busy (never the wedge one)
-    entry_grace: float = 60.0  # seconds a live daemon gets to list a tunnel
+    # Seconds a live daemon gets to list a tunnel. It needs about 3; after a failed try go-ios itself
+    # waits 30s, then 60s, 120s, 240s, 300s, and only a new daemon starts that count again.
+    entry_grace: float = 45.0
     entry_ticks: int = 3  # ticks past the grace without an entry before a restart
     wda_start_grace: float = 90.0  # seconds a fresh runner gets before it counts as dead
+    # The runner's log says it runs: the driver answers 2-6s later (132 starts: median 7s from the launch).
+    running_grace: float = 25.0
+    # iOS holds the runner back (locked, or asking for the passcode); it goes on by itself once a person acts,
+    # and gives up after 60s. A normal start passes this point in under 3s.
+    waiting_grace: float = 8.0
+    direct_interval: float = 5.0  # between restarts of a port forward that no longer reaches a working driver
+    direct_tries: int = 3
+    return_settle: float = 10.0  # after a reconnect the old driver can still answer; it is about to die
+    # iOS refuses to launch the driver (not trusted, signing ended). Each launch puts an alert on the phone.
+    refused_after: int = 4
+    refused_interval: float = 300.0
+    replug_retry: float = 600.0  # a daemon restart costs nothing once the link is dead, so it is tried again
     release_interval: float = 45.0  # seconds between Home presses for one wedge (WDA answers ~20s after one)
     refresh_interval: float = 20.0  # seconds between per-device tunnel refreshes (go-ios DELETE /tunnel/{udid})
     refreshes_before_restart: int = 3  # refreshes that failed to bring the listener back before a daemon restart
@@ -178,6 +221,7 @@ class Decision:
     actions: list[str] = field(default_factory=list)
     detail: str = ""
     ladder: dict | None = None  # the pipe-stall ladder's report, on the tick it ends (timings per step)
+    needs: str = ""  # what only a person can do (NEEDS_*); "" while the link recovers by itself
 
 
 READY = "ready"
@@ -192,6 +236,8 @@ EXTERNAL_TUNNEL_DOWN = "external-tunnel-down"
 PIPE_STALL = "pipe-stall"  # the ladder's first step: waiting for the stall to clear by itself
 PIPE_STALL_SERVICE = "pipe-stall-service"  # restarting Apple Mobile Device Service through the helper
 PIPE_STALL_USB = "pipe-stall-usb"  # restarting the phone's USB device node through the helper
+
+FAST_STATES = (STARTING, UNPLUGGED, WAITING_TUNNEL, RECOVERING_TUNNEL, RECOVERING_RUNNER)
 
 TUNNEL_MODES = ("userspace", "kernel", "pmd3")
 
@@ -224,6 +270,13 @@ MESSAGES = {
 
 LOST_MESSAGE = ("Phone link paused: the phone is plugged in, but Apple's USB program lost it. "
                 "Restarting that program…")
+LOST_NEEDS_UNLOCK = ("Unlock the phone: iOS holds back USB data after a drop until it is unlocked. "
+                     "If it stays lost, unplug and replug it, then restart the PC")
+LOCKED_MESSAGE = ("Phone link paused: unlock the iPhone. If it asks for the passcode to allow UI automation, "
+                  "type it on the phone")
+DISABLED_MESSAGE = "Phone link paused: the iPhone is switched off in Windows. Switching it on again…"
+DISABLED_BY_HAND = ("The iPhone is switched off in Windows. Open Device Manager > Universal Serial Bus devices, "
+                    "right-click Apple Mobile Device USB Composite Device and choose Enable device")
 
 
 class Decider:
@@ -255,6 +308,13 @@ class Decider:
         self.next_runner_start = 0.0
         self.device_returned_at: float | None = None
         self.device_seen = True
+        self.device_id: int | None = None
+        self.usb_returned_at: float | None = None
+        self.next_enable = 0.0
+        self.stale_since: float | None = None
+        self.next_direct = 0.0
+        self.direct_restarts = 0
+        self.replug_since: float | None = None
         # The pipe-stall ladder: consecutive stalled probes, when the stall began, and the
         # ladder's own record ({"step", "since", "sent", "result", "steps": [...]}) while it runs.
         self.stall_ticks = 0
@@ -281,6 +341,10 @@ class Decider:
         backoff = self.policy.tunnel_backoff[min(self.tunnel_starts, len(self.policy.tunnel_backoff) - 1)]
         self.tunnel_starts += 1
         self.next_tunnel_start = now + backoff
+
+    def retry_now(self) -> None:
+        """A flow or a person asked: whatever was waiting out a backoff is tried on the next look."""
+        self.next_runner_start = 0.0
 
     def route_failed(self) -> None:
         """A runner start found the route dead: hold further starts until a probe answers."""
@@ -311,6 +375,10 @@ class Decider:
         now = self.clock()
         policy = self.policy
 
+        if obs.device_present is None and not self.device_seen:
+            # Apple's program did not answer: that says nothing new about a phone that was gone.
+            return Decision(UNPLUGGED, MESSAGES[UNPLUGGED], detail="Apple's USB program does not answer",
+                            needs=NEEDS_PLUG)
         if obs.device_present is False:
             if self.device_seen:
                 self.device_seen = False
@@ -321,28 +389,44 @@ class Decider:
             if not (self.ladder and self.ladder["step"] == "usb"):
                 self._end_stall()
             self.state = UNPLUGGED
+            if obs.disabled:
+                if not obs.helper_available:
+                    return Decision(UNPLUGGED, DISABLED_BY_HAND, detail="disabled in Windows", needs=NEEDS_ENABLE)
+                actions = []
+                if now >= self.next_enable:
+                    self.next_enable = now + policy.enable_interval
+                    actions = ["enable_iphone"]
+                return Decision(UNPLUGGED, DISABLED_MESSAGE, actions, detail="disabled in Windows")
             if not obs.on_bus:
                 self.lost_since = None
-                return Decision(UNPLUGGED, MESSAGES[UNPLUGGED])
+                return Decision(UNPLUGGED, MESSAGES[UNPLUGGED], needs=NEEDS_PLUG)
             if self.lost_since is None:
                 self.lost_since, self.lost_restarts = now, 0
             if self.lost_restarts >= len(policy.lost_waits):
-                return Decision(UNPLUGGED, "Unlock the phone: iOS holds back USB data after a drop until it is unlocked. "
-                                "If it stays lost, restart the PC: Apple's USB driver is stuck",
+                return Decision(UNPLUGGED, LOST_NEEDS_UNLOCK, needs=NEEDS_UNLOCK,
                                 detail="Apple's USB program still does not list the phone")
             if now - self.lost_since < policy.lost_waits[self.lost_restarts]:
+                if self.lost_restarts >= 2:  # both repairs ran and failed; the later ones are only another try
+                    return Decision(UNPLUGGED, LOST_NEEDS_UNLOCK, needs=NEEDS_UNLOCK,
+                                    detail="Apple's USB program still does not list the phone")
                 return Decision(UNPLUGGED, LOST_MESSAGE, detail="Windows has the phone, Apple's USB program does not")
             self.lost_restarts += 1
             deeper = self.lost_restarts > 1 and obs.helper_available
             return Decision(UNPLUGGED, LOST_MESSAGE, ["reset_lost_usb" if deeper else "restart_apple_usb"],
                             detail="Windows has the phone, Apple's USB program does not")
         self.lost_since = None
-        returned = not self.device_seen
+        blinked = (self.device_seen and None not in (obs.device_id, self.device_id)
+                   and obs.device_id != self.device_id)
+        if obs.device_id is not None:
+            self.device_id = obs.device_id
+        returned = not self.device_seen or blinked
         if returned:
             # The phone just came back. go-ios's daemon re-creates the tunnel on
             # its own; give it the full grace before judging the entry.
             self.device_seen = True
-            self.device_returned_at = now
+            self.device_returned_at = self.usb_returned_at = now
+            self.direct_restarts = 0
+            self.next_runner_start = 0.0
             self.entry_misses = 0
             self.route_failures = 0
             self.outage_restarts = self.tunnel_starts = 0
@@ -355,7 +439,7 @@ class Decider:
             # `ios forward` is bound to the USB connection the phone just dropped; a forward from
             # before the drop accepts locally and never reaches the phone.
             return Decision(WAITING_TUNNEL, MESSAGES[WAITING_TUNNEL], ["start_forwards"],
-                            detail="phone returned to USB")
+                            detail=BLINK_DETAIL if blinked else RETURN_DETAIL)
 
         if not obs.tunnel_alive:
             if not policy.manage_tunnel:
@@ -369,6 +453,17 @@ class Decider:
             self.state = RECOVERING_TUNNEL
             return Decision(RECOVERING_TUNNEL, MESSAGES[RECOVERING_TUNNEL], detail="waiting out tunnel backoff")
 
+        answering = obs.wda == "up" and obs.runwda_alive
+        if answering and self._settling(now):
+            self.state = WAITING_TUNNEL
+            return Decision(WAITING_TUNNEL, MESSAGES[WAITING_TUNNEL],
+                            detail="the driver from before the reconnect still answers; waiting for it to end")
+        if not obs.tunnel_entry and answering:
+            # The runner lives on this tunnel, so an answering driver proves it. All nine daemon restarts made
+            # on a missing entry while the driver answered killed a working link.
+            self.entry_misses = self.wedged_ticks = self.releases = self.runner_restarts = 0
+            self.state = READY
+            return Decision(READY, MESSAGES[READY], detail="the tunnel list is silent; the driver answers")
         if not obs.tunnel_entry:
             since = max(filter(None, (self.tunnel_started_at, self.device_returned_at)), default=self.started_at)
             if now - since < policy.entry_grace:
@@ -386,7 +481,8 @@ class Decider:
         # probe then is noise, and refreshing kills a working runner.
         stale = obs.tunnel_listening is False and obs.wda != "up"
         self.stale_ticks = self.stale_ticks + 1 if stale else 0
-        if stale and self.stale_ticks >= 2:
+        self.stale_since = (self.stale_since if self.stale_since is not None else now) if stale else None
+        if stale and self.stale_ticks >= 2 and now - self.stale_since >= policy.tick:
             # go-ios keeps a tunnel record after its userspace listener dies (seen after a
             # replug: port 60107 listed, nothing listening). The daemon's own
             # per-device refresh rebuilds it in under 5s; killing the daemon does not help.
@@ -423,7 +519,7 @@ class Decider:
                 self.state = STARTING
 
         if self.state in (NEEDS_REPLUG, EXTERNAL_TUNNEL_DOWN) and obs.wda != "up":
-            return Decision(self.state, MESSAGES[self.state])
+            return Decision(self.state, MESSAGES[self.state], needs=NEEDS_CABLE if self.state == NEEDS_REPLUG else "")
 
         # A forward that accepts the connection with no runner behind it looks
         # "wedged" (accepts, never answers) but is plainly down.
@@ -433,8 +529,26 @@ class Decider:
             self.wedged_ticks = 0
             self.releases = 0
             self.runner_restarts = 0
+            self.direct_restarts = 0
             self.state = READY
             return Decision(READY, MESSAGES[READY])
+
+        if obs.direct and obs.runwda_alive and self.direct_restarts < policy.direct_tries:
+            # The driver works; only the port forward points at a USB connection that is gone.
+            self.wedged_ticks = 0
+            self.state = RECOVERING_RUNNER
+            if now < self.next_direct:
+                return Decision(RECOVERING_RUNNER, MESSAGES[RECOVERING_RUNNER], detail="new port forward starting")
+            self.next_direct = now + policy.direct_interval
+            self.direct_restarts += 1
+            return Decision(RECOVERING_RUNNER, MESSAGES[RECOVERING_RUNNER], ["start_forwards"],
+                            detail="the driver answers, the port forward does not reach it")
+        since_start = None if self.runner_started_at is None else now - self.runner_started_at
+        if (obs.runwda_alive and obs.runner_phase == "waiting" and since_start is not None
+                and policy.waiting_grace <= since_start < policy.wda_start_grace):
+            self.state = RECOVERING_RUNNER
+            return Decision(RECOVERING_RUNNER, LOCKED_MESSAGE, detail="iOS holds the driver back until the phone is unlocked",
+                            needs=NEEDS_UNLOCK)
 
         if wda == "wedged":
             if obs.activity_landed:
@@ -479,21 +593,25 @@ class Decider:
             return Decision(WAITING_TUNNEL, MESSAGES[WAITING_TUNNEL], actions,
                             detail="runner not started: the phone's USB route is not answering")
         if not obs.runwda_alive:
-            hint = runner_hint(obs.runner_error)
+            hint, needs = runner_hint(obs.runner_error), runner_needs(obs.runner_error)
             message = f"{MESSAGES[RECOVERING_RUNNER]} {hint}".strip() if hint else MESSAGES[RECOVERING_RUNNER]
             if "signature expired" in obs.runner_error:
                 # Every launch of an expired driver puts an "is no longer available" alert on the phone.
                 self.state = RECOVERING_RUNNER
                 return Decision(RECOVERING_RUNNER, f"Phone link paused. {hint}", actions,
-                                detail="not started until the driver is re-signed")
-            if now >= self.next_runner_start:
-                actions.append("start_runwda")
-                self.state = RECOVERING_RUNNER
-                return Decision(RECOVERING_RUNNER, message, actions, detail=obs.runner_error or "runner not running")
+                                detail="not started until the driver is re-signed", needs=needs)
+            start_at = self.next_runner_start
+            if needs == NEEDS_TRUST and start_at and self.runner_restarts >= policy.refused_after:
+                start_at = (self.runner_started_at or now) + policy.refused_interval
             self.state = RECOVERING_RUNNER
-            return Decision(RECOVERING_RUNNER, message, actions, detail="waiting out runner backoff")
+            if now >= start_at:
+                actions.append("start_runwda")
+                return Decision(RECOVERING_RUNNER, message, actions, detail=obs.runner_error or "runner not running",
+                                needs=needs)
+            return Decision(RECOVERING_RUNNER, message, actions, detail="waiting out runner backoff", needs=needs)
         started = self.runner_started_at
-        if started is not None and now - started < policy.wda_start_grace:
+        grace = policy.running_grace if obs.runner_phase == "running" else policy.wda_start_grace
+        if started is not None and now - started < grace:
             self.state = RECOVERING_RUNNER
             return Decision(RECOVERING_RUNNER, MESSAGES[RECOVERING_RUNNER], actions, detail="runner still starting")
         if started is None:
@@ -511,6 +629,13 @@ class Decider:
                             detail="runner alive but the driver never answered")
         self.state = RECOVERING_RUNNER
         return Decision(RECOVERING_RUNNER, MESSAGES[RECOVERING_RUNNER], actions, detail="waiting out runner backoff")
+
+    def _settling(self, now: float) -> bool:
+        """The phone just reconnected and its driver has not been started again since."""
+        back = self.usb_returned_at
+        if back is None or now - back >= self.policy.return_settle:
+            return False
+        return self.runner_started_at is None or self.runner_started_at < back
 
     # -- the pipe-stall ladder ---------------------------------------------------
 
@@ -602,7 +727,7 @@ class Decider:
                 action = LADDER_ACTIONS[step]
                 verify = policy.stall_verify if step == "service" else policy.stall_usb_verify
                 if not lad["sent"]:
-                    if not obs.helper_available:
+                    if not obs.helper_available and not (step == "service" and obs.user_restart):
                         self._ladder_next(now, "skipped: USB recovery helper not installed")
                         continue
                     lad["sent"] = True
@@ -631,7 +756,7 @@ class Decider:
             self.state = NEEDS_REPLUG
             return Decision(NEEDS_REPLUG, message, detail=report["summary"] + ": " + "; ".join(
                 f"{s['step']} {s['seconds']:g}s ({s['outcome']})" for s in report["steps"]),
-                ladder=report if fresh else None)
+                ladder=report if fresh else None, needs=NEEDS_CABLE)
 
     def _tunnel_dead(self, now: float, why: str) -> Decision:
         if not self.policy.manage_tunnel:
@@ -641,8 +766,14 @@ class Decider:
         if self.outage_restarts >= 1:
             # One fresh daemon already failed to reach the phone while it sat
             # on the bus: killing more of them never helped, a replug does.
+            if self.state != NEEDS_REPLUG or self.replug_since is None:
+                self.replug_since = now
             self.state = NEEDS_REPLUG
-            return Decision(NEEDS_REPLUG, MESSAGES[NEEDS_REPLUG], detail=why)
+            if now - self.replug_since < self.policy.replug_retry:
+                return Decision(NEEDS_REPLUG, MESSAGES[NEEDS_REPLUG], detail=why, needs=NEEDS_CABLE)
+            self.replug_since = now
+            return Decision(NEEDS_REPLUG, MESSAGES[NEEDS_REPLUG], ["restart_tunnel"], detail=f"{why}; another try",
+                            needs=NEEDS_CABLE)
         if now < self.next_tunnel_start:
             self.state = RECOVERING_TUNNEL
             return Decision(RECOVERING_TUNNEL, MESSAGES[RECOVERING_TUNNEL], detail="waiting out tunnel backoff")
@@ -666,11 +797,21 @@ def read_status(state: Path | None = None) -> dict:
     except (OSError, ValueError):
         return {"state": "unknown", "message": "Phone link supervisor has not reported yet", "alive": False}
     data["alive"] = supervisor_alive(state)
+    age = _age(data.get("updatedAt"))
+    if data["alive"] and data.get("state") == READY and age is not None and age > STATUS_STALE:
+        data.update(state="stopped", message="The phone link program stopped answering; it restarts by itself")
     if not data["alive"]:
         # What a stopped supervisor last wrote is history, not the link: a "ready" left from a
         # previous session was read as ready on 2026-10-05 and 10-06 while nothing ran.
         data.update(state="stopped", message="The phone link is not running; open the app to start it")
     return data
+
+
+def _age(stamp: object) -> float | None:
+    try:
+        return time.time() - datetime.fromisoformat(str(stamp)).timestamp()
+    except ValueError:
+        return None
 
 
 def replace_file(tmp: Path, target: Path, attempts: int = 5) -> None:
@@ -730,13 +871,8 @@ def _pid_alive(pid: int, image_prefix: str = "") -> bool:
     if pid <= 0:
         return False
     if sys.platform == "win32":
-        proc = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH", "/FO", "CSV"], capture_output=True,
-                              text=True, creationflags=subprocess.CREATE_NO_WINDOW)
-        first = proc.stdout.strip().splitlines()
-        if not first or not first[0].startswith('"'):
-            return False
-        image = first[0].split('","')[0].strip('"').lower()
-        return image.startswith(image_prefix.lower()) if image_prefix else True
+        image = win_process.image(pid)
+        return bool(image) and image.startswith(image_prefix.lower())
     try:
         os.kill(pid, 0)
         return True
@@ -820,14 +956,18 @@ def ensure_running(state: Path | None = None, *, python: str | None = None) -> d
     state.mkdir(parents=True, exist_ok=True)
     if supervisor_alive(state):
         return {"started": False, "alive": True}
+    return {"started": True, "alive": True, "pid": _spawn_supervisor(state, python=python)}
+
+
+def _spawn_supervisor(state: Path, *extra: str, python: str | None = None) -> int:
     env = os.environ.copy()
     env["VIDEO_DROP_STATE"] = str(state)
     env["PYTHONIOENCODING"] = "utf-8"
     exe = python or sys.executable
     if sys.platform == "win32" and exe.lower().endswith("pythonw.exe"):
         exe = exe[:-len("pythonw.exe")] + "python.exe"
-    pid = spawn_detached([exe, "-m", "video_drop.link_supervisor"], state / "link-supervisor.log", cwd=ROOT, env=env)
-    return {"started": True, "alive": True, "pid": pid}
+    return spawn_detached([exe, "-m", "video_drop.link_supervisor", *extra], state / "link-supervisor.log", cwd=ROOT,
+                          env=env)
 
 
 def stop_supervisor(state: Path | None = None) -> bool:
@@ -835,6 +975,9 @@ def stop_supervisor(state: Path | None = None) -> bool:
     stay), so the next supervisor adopts them; nothing on the phone side changes."""
     state = state or state_dir()
     path = state / PID_FILE
+    if not supervisor_alive(state):
+        path.unlink(missing_ok=True)  # after a crash or a PC restart the number can name another program
+        return False
     try:
         pid = int(path.read_text(encoding="utf-8").strip())
     except (OSError, ValueError):
@@ -843,7 +986,8 @@ def stop_supervisor(state: Path | None = None) -> bool:
         path.unlink(missing_ok=True)
         return False
     if sys.platform == "win32":
-        subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+        subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True, timeout=15,
+                       creationflags=subprocess.CREATE_NO_WINDOW)
     else:
         os.kill(pid, 15)
     for _ in range(20):
@@ -895,7 +1039,12 @@ class Runner:
         # proc_status per go-ios process from the latest observe(): each is one `tasklist` spawn
         # (~50-100 ms on Windows), so the status payload reuses them instead of asking again.
         self.last_pids: dict[str, str] = {}
-        self._helper: tuple[float, bool] = (0.0, False)  # (checked at, installed)
+        self.device_id: int | None = None  # Apple's number for the current USB attachment
+        self.proven = False  # the driver answered since the last start: its bundle and developer image are fine
+        self.health: dict = {}  # power, port and signing, refreshed on a thread of its own
+        self.beat = 0
+        self.driver_starts = 0  # a flow that sees this number change knows its app is no longer in front
+        self._helper: tuple[float, bool] = (float("-inf"), False)  # (checked at, installed)
         self.helper_check_interval = 300.0
 
         # One owner: the driver's files (pids, logs, wda_session, the activity
@@ -920,26 +1069,27 @@ class Runner:
             return None
 
     def device_present(self) -> bool | None:
-        proc = self._ios(["list"], timeout=10)
-        if proc is None:
-            return None
-        for obj in self.device._json_lines(proc.stdout + proc.stderr):
-            if "deviceList" in obj:
-                return bool(obj["deviceList"])
-        return None
+        """Does Apple's USB program list the phone? Asked over its own socket: `ios list` is a process start,
+        and on a loaded PC that took longer than its 10s limit while the phone was fine."""
+        status, _ms, devices = link_probe.mux_list_devices(2.0)
+        if status != "ok":
+            self.device_id = None
+            # Refused means the program does not run at all, so nothing can list the phone.
+            return False if status == "ConnectionRefusedError" else None
+        self.device_id = link_probe.usb_device_id(devices, self.config.SIDETAP_UDID)
+        return self.device_id is not None
+
+    def usb_changed(self) -> bool:
+        """A cheap look between two ticks: did the phone leave, or leave and come back?"""
+        status, _ms, devices = link_probe.mux_list_devices(1.0)
+        return status == "ok" and link_probe.usb_device_id(devices, self.config.SIDETAP_UDID) != self.device_id
 
     def tunnel_entry(self) -> dict | None:
         if self.tunnel_mode == "pmd3":
             return self._pmd3_entry()
-        # The daemon's API answers in ~0.4s; when it stalls (a jammed userspace tunnel) this
-        # must not hold the loop that has ~39s to release a wedge.
-        proc = self._ios(["tunnel", "ls"], timeout=4)
-        if proc is None:
-            return None
-        for obj in self.device._json_lines(proc.stdout + proc.stderr):
-            if obj.get("level"):
-                continue
-            if obj.get("address") and obj.get("rsdPort"):
+        # The daemon's own API, bounded: a stalled one must not hold the loop that has ~39s to release a wedge.
+        for obj in link_probe.tunnel_daemon_entries(2.0)[2]:
+            if obj.get("rsdPort"):
                 userspace = bool(obj.get("userspaceTun"))
                 if userspace != (self.tunnel_mode == "userspace"):
                     # The listed tunnel is not the kind this mode was told to expect: adopting it
@@ -952,9 +1102,7 @@ class Runner:
         return None
 
     def _pmd3_entry(self) -> dict | None:
-        from .link_probe import pmd3_entries
-
-        status, _ms, entries = pmd3_entries()
+        status, _ms, entries = link_probe.pmd3_entries()
         if status != "ok":
             return None
         udid = self.config.SIDETAP_UDID
@@ -974,9 +1122,7 @@ class Runner:
             self._event({"event": "warning", "detail": text})
 
     def pmd3_alive(self) -> bool:
-        from .link_probe import pmd3_entries
-
-        return pmd3_entries()[0] == "ok"
+        return link_probe.pmd3_entries()[0] == "ok"
 
     @staticmethod
     def port_listening(port) -> bool:
@@ -1014,8 +1160,23 @@ class Runner:
             return f"tunnel refresh failed: {exc}"
 
     def route_ok(self, timeout: float = 15) -> bool:
-        proc = self._ios(["image", "list"], timeout=timeout)
-        return proc is not None and proc.returncode == 0
+        """Lockdown on the phone answers. Asked directly: `ios image list` asks the same service, but only
+        after a process start."""
+        if self.device_id is None:
+            self.device_present()
+        return self.device_id is not None and link_probe.lockdown_query_type(self.device_id, min(timeout, 5.0))[0] == "ok"
+
+    def driver_direct(self) -> bool:
+        """Does the driver answer over a fresh connection of our own, past the port forward?"""
+        return self.device_id is not None and link_probe.wda_status_direct(self.device_id, 2.0,
+                                                                          self.config.WDA_PORT)[0] == "ok"
+
+    def runner_phase(self) -> str:
+        """How far the running driver got, from its own log: "waiting", "running", or "" (cannot tell)."""
+        text = self.device.log_tail("runwda", 30)
+        if "didFormPlan" in text:
+            return "running"
+        return "waiting" if '"authorized":true' in text else ""
 
     def viewer_running(self) -> bool:
         """SideTap's viewer runs its own healer (admin.up() after 45s of silence). Two
@@ -1097,7 +1258,15 @@ class Runner:
             return False
         landed = mtime > self.last_activity_mtime and time.time() - mtime < self.policy.tick * 2
         self.last_activity_mtime = max(self.last_activity_mtime, mtime)
-        return landed
+        return landed or self.long_request_running()
+
+    def long_request_running(self) -> bool:
+        """The driver client is inside a request that is long by nature (typing a caption): not a wedge yet."""
+        try:
+            until = float((self.config.STATE_DIR / LONG_REQUEST_FILE).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        return time.time() < until
 
     def observe(self) -> Observation:
         busy = read_busy(self.state) is not None
@@ -1117,16 +1286,21 @@ class Runner:
                 pids["tunnel"] = self.device.proc_status("tunnel")
         self.last_pids = pids
         present = self.device_present()
-        on_bus = None
+        on_bus, disabled = None, False
+        from . import apple_usb
         if present is False:
             wda = "down"
-            from . import apple_usb
             on_bus = apple_usb.windows_sees_phone(self.config.SIDETAP_UDID)
+            disabled = bool(on_bus) and apple_usb.phone_disabled(self.config.SIDETAP_UDID)
         # The pipe probe only runs while WDA is silent: an answering WDA already proves the pipe,
         # and a broken link pays at most ~4s here (two 2s probes) before anything else.
         pipe: str | None = "ok" if wda == "up" else None
         if wda != "up" and present is not False:
             pipe = self.pipe_state()
+        # Seconds count while a wedge is judged, so a silent driver is asked past the forward only once a Home
+        # press did not help.
+        direct = (pipe == "ok" and runwda_alive and (wda == "down" or (wda == "wedged" and self.decider.releases > 0))
+                  and self.driver_direct())
         entry = self.tunnel_entry() if (present is not False and tunnel_alive) else None
         # Every connect to the userspace port is a half-open tunnel client go-ios logs as a
         # failed preamble; probing it every tick coincided with the link cycling every ~40s.
@@ -1143,7 +1317,10 @@ class Runner:
             if time.monotonic() - self.last_route_probe >= interval:
                 route = self.route_ok()
                 self.last_route_probe = time.monotonic()
-        return Observation(device_present=present, on_bus=on_bus, tunnel_alive=tunnel_alive, tunnel_entry=entry is not None,
+        return Observation(device_present=present, on_bus=on_bus, disabled=disabled, device_id=self.device_id,
+                           direct=direct, runner_phase=self.runner_phase() if runwda_alive and wda != "up" else "",
+                           user_restart=pipe == "stalled" and not apple_usb.has_service() and apple_usb.store_version(),
+                           tunnel_alive=tunnel_alive, tunnel_entry=entry is not None,
                            tunnel_listening=listening,
                            route_ok=route, runwda_alive=runwda_alive,
                            forwards_alive=all(pids[name] == "running" for name in self.forward_names),
@@ -1187,6 +1364,14 @@ class Runner:
         """
         if sys.platform != "win32":
             return []
+        ours = set()
+        for known_name in self.device.PROCS:
+            try:
+                ours.add(int(self.device._pid_file(known_name).read_text().strip()))
+            except (OSError, ValueError):
+                pass
+        if not any(image == "ios.exe" and pid not in ours for pid, image in win_process.listing().items()):
+            return []  # asking for command lines costs a PowerShell start, seconds on a loaded PC
         try:
             proc = subprocess.run(["powershell", "-NoProfile", "-Command",
                                    "Get-CimInstance Win32_Process -Filter \"Name='ios.exe'\" | "
@@ -1231,17 +1416,29 @@ class Runner:
         if not self.route_ok(timeout=6):
             self.decider.route_failed()
             return "phone route not answering; runner not started"
-        bundle = self.device.detect_wda_bundle()
+        # A driver that worked a moment ago needs no search and no image check: both survive a USB drop. A start
+        # that fails clears ``proven``, so the next one checks everything.
+        bundle = self._cached_bundle() if self.proven else None
+        self.proven = False
         if not bundle:
-            return "no WebDriverAgent bundle found on the phone"
-        if not self.device.ddi_mounted():
-            ok, msg = self.device.mount_ddi()
-            if not ok:
-                return f"developer image: {msg}"
+            bundle = self.device.detect_wda_bundle()
+            if not bundle:
+                return "no WebDriverAgent bundle found on the phone"
+            if not self.device.ddi_mounted():
+                ok, msg = self.device.mount_ddi()
+                if not ok:
+                    return f"developer image: {msg}"
         pid = self._spawn("runwda", ["runwda", f"--bundleid={bundle}", f"--testrunnerbundleid={bundle}",
                                      "--xctestconfig=WebDriverAgentRunner.xctest"])
+        self.driver_starts += 1
         self.decider.runner_started()
         return f"started runner pid {pid}"
+
+    def _cached_bundle(self) -> str | None:
+        try:
+            return self.config.WDA_BUNDLE_ID or self.device._wda_cache_file().read_text(encoding="utf-8").strip() or None
+        except OSError:
+            return None
 
     def start_forwards(self) -> str:
         self._stop(("forward8100", "forward9100"))
@@ -1297,11 +1494,25 @@ class Runner:
         result = usb_helper.request("restart-usb-device")
         return f"USB reset {'done' if result.get('ok') else 'failed'} ({result.get('detail', '')}); " + apple_usb.restart(stopped=True)
 
+    def enable_iphone(self) -> str:
+        """Both helper commands first switch a disabled iPhone on again; this one does not reset it afterwards."""
+        from . import usb_helper
+        result = usb_helper.request("restart-apple-service")
+        return f"enable the iPhone: {result.get('detail', '')}"
+
     def restart_apple_service(self) -> str:
-        return self._helper_step("restart-apple-service")
+        from . import apple_usb
+        if apple_usb.has_service() or not apple_usb.store_version():
+            return self._helper_step("restart-apple-service")
+        self.decider.ladder_step_result(None, "Store version")
+        return apple_usb.restart()
 
     def restart_usb_device(self) -> str:
-        return self._helper_step("restart-usb-device")
+        from . import apple_usb
+        text = self._helper_step("restart-usb-device")
+        if not apple_usb.has_service() and apple_usb.store_version():
+            text += "; " + apple_usb.restart(stopped=True)  # the helper ends this program and cannot start it for a user
+        return text
 
     def apply(self, action: str) -> str:
         return {
@@ -1311,6 +1522,7 @@ class Runner:
             "start_forwards": self.start_forwards, "release_springboard": self.release_springboard,
             "restart_apple_service": self.restart_apple_service, "restart_usb_device": self.restart_usb_device,
             "restart_apple_usb": self.restart_apple_usb, "reset_lost_usb": self.reset_lost_usb,
+            "enable_iphone": self.enable_iphone,
         }[action]()
 
     def _viewer_check(self) -> None:
@@ -1325,8 +1537,12 @@ class Runner:
     def tick(self) -> Decision:
         requested = (self.state / REQUEST_FILE).is_file()
         if requested:
-            (self.state / REQUEST_FILE).unlink(missing_ok=True)
+            try:
+                (self.state / REQUEST_FILE).unlink(missing_ok=True)
+            except OSError:
+                pass  # the asking process still has it open; the next look removes it
             self.last_route_probe = 0.0
+            self.decider.retry_now()
         obs = self.observe()
         decision = self.decider.step(obs)
         results = []
@@ -1336,6 +1552,7 @@ class Runner:
                                                  "its own link healer. Close the viewer to let the app own the link.",
                                detail=f"viewer running; not doing {decision.actions}")
         for action in decision.actions:
+            self.beat += 1
             if self.observe_only or standby:
                 results.append(f"would {action}")
                 # Keep the counters honest as if the action had run, so the log
@@ -1355,14 +1572,17 @@ class Runner:
             if decision.state != self.last_state:
                 self.since = _now_iso()
             event = {"state": decision.state, "message": decision.message, "detail": decision.detail,
-                     "actions": results, "requested": requested, "observation": obs.__dict__}
+                     "needs": decision.needs, "actions": results, "requested": requested, "observation": obs.__dict__}
             if obs.pipe is not None or self.last_pipe:
                 event["pipeProbe"] = self.last_pipe
             if decision.ladder:
                 event["ladder"] = decision.ladder  # the whole stall: each step, its seconds and outcome
             self._event(event)
             self.last_state = decision.state
+        if decision.state == READY:
+            self.proven = True
         payload = {"state": decision.state, "message": decision.message, "detail": decision.detail,
+                   "needs": decision.needs, "driverStarts": self.driver_starts, **self.health,
                    "since": self.since, "updatedAt": _now_iso(), "busy": read_busy(self.state),
                    "pids": {n: self.last_pids[n] if n in self.last_pids else self.device.proc_status(n)
                             for n in ("tunnel", "runwda", *self.forward_names)},
@@ -1378,26 +1598,113 @@ class Runner:
         return decision
 
     def _event(self, event: dict) -> None:
-        with (self.state / self.events_file).open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps({"ts": _now_iso(), **event}) + "\n")
+        try:
+            with (self.state / self.events_file).open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps({"ts": _now_iso(), **event}) + "\n")
+        except OSError:
+            pass  # a log line another program blocked is no reason to stop looking after the phone
+
+    # -- slow measurements, never on the loop --
+
+    def measure_health(self) -> None:
+        """Power, port and signing. Each one is only ever advice, so a failed read changes nothing."""
+        from .setup_check import saved_wda_signature, signing_status
+
+        reads: list[dict] = self.__dict__.setdefault("_power_reads", [])
+        if self.last_state == READY:
+            reads.append(link_probe.battery_snapshot(self.config.SIDETAP_UDID, ios=self.ios))
+            del reads[:-6]
+        port = link_probe.port_report(link_probe.recent_events(self.state / self.events_file))
+        signing = signing_status(saved_wda_signature())
+        if signing:
+            signing = {key: signing[key] for key in ("expires", "daysLeft", "state", "command")}
+        warnings = [text for text in (signing_warning(signing), link_probe.power_warning(reads),
+                                      link_probe.port_warning(port)) if text]
+        if warnings and warnings != self.health.get("warnings"):
+            self._event({"event": "warning", "detail": " ".join(warnings)})
+        self.health = {"power": reads[-1] if reads else None, "port": port, "signing": signing, "warnings": warnings}
+
+    def _health_loop(self) -> None:
+        while True:
+            time.sleep(HEALTH_EVERY if self.health else 60.0)
+            try:
+                self.measure_health()
+            except Exception as exc:
+                self._event({"event": "health check failed", "detail": repr(exc)})
+
+    def _watchdog(self) -> None:
+        """End a supervisor whose loop hangs and leave a fresh one behind.
+
+        Counts its own looks instead of clock time, so a PC that slept is not taken for a hang."""
+        seen, same = -1, 0
+        while True:
+            time.sleep(5.0)
+            seen, same = self.beat, same + 1 if self.beat == seen else 0
+            if same * 5.0 >= HANG_SECONDS:
+                self._event({"event": "supervisor hung", "detail": f"no progress for {HANG_SECONDS:g}s; replaced"})
+                _spawn_supervisor(self.state, "--takeover")
+                os._exit(70)
 
     def run(self) -> None:
+        import threading
+
         (self.state / self.pid_file).write_text(str(os.getpid()), encoding="utf-8")
         self._event({"event": "observer started" if self.observe_only else "supervisor started",
                      "pid": os.getpid(), "ios": self.ios})
         if not self.observe_only:
             write_status(self.state, Decision(STARTING, "Phone link starting"), since=_now_iso())
+            for work in (self._watchdog, self._health_loop):
+                threading.Thread(target=work, name=work.__name__, daemon=True).start()
+        failures = 0
         while True:
+            self.beat += 1
+            decision = None
             try:
-                self.tick()
+                decision = self.tick()
+                failures = 0
             except Exception as exc:
-                self._event({"event": "tick failed", "detail": repr(exc)})
-            waited = 0.0
-            while waited < self.policy.tick:
-                if not self.observe_only and (self.state / REQUEST_FILE).is_file():
-                    break
-                time.sleep(1.0)
-                waited += 1.0
+                failures += 1
+                self._event({"event": "tick failed", "detail": repr(exc), "at": _where(exc), "inARow": failures})
+                if failures >= TICK_FAILURES:
+                    raise
+                if failures > 1:
+                    self._report_trouble(exc)
+            self._pause(decision)
+
+    def _report_trouble(self, exc: Exception) -> None:
+        """A waiting flow must not read the last good state while the loop fails."""
+        try:
+            write_status(self.state, Decision(STARTING, "Phone link paused: the link program hit a problem and tries again",
+                                              detail=repr(exc)), since=_now_iso())
+        except OSError:
+            pass
+
+    def _pause(self, decision: Decision | None) -> None:
+        """Wait for the next look; a request or a change on USB ends the wait."""
+        recovering = decision is not None and decision.state in FAST_STATES
+        until = time.monotonic() + (self.policy.fast_tick if recovering else self.policy.tick)
+        while (left := until - time.monotonic()) > 0:
+            if not self.observe_only and (self.state / REQUEST_FILE).is_file():
+                return
+            time.sleep(min(1.0, left))
+            if not recovering and self.usb_changed():
+                return
+
+
+def _where(exc: BaseException) -> str:
+    trace = exc.__traceback__
+    while trace is not None and trace.tb_next is not None:
+        trace = trace.tb_next
+    return f"{Path(trace.tb_frame.f_code.co_filename).name}:{trace.tb_lineno}" if trace else ""
+
+
+def signing_warning(signing: dict | None) -> str | None:
+    if not signing or signing["state"] == "ok":
+        return None
+    if signing["state"] == "expired":
+        return f"The control app's signing ended. Run: {signing['command']}"
+    left = "today" if signing["state"] == "today" else f"in {signing['daysLeft']} day{'s' if signing['daysLeft'] != 1 else ''}"
+    return f"The control app's signing ends {left}. Run: {signing['command']}"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1412,19 +1719,31 @@ def main(argv: list[str] | None = None) -> int:
                              "Overrides LINK_TUNNEL_MODE")
     parser.add_argument("--no-mjpeg-forward", action="store_true",
                         help="do not forward :9100 (the MJPEG stream); overrides LINK_SKIP_MJPEG_FORWARD")
+    parser.add_argument("--takeover", action="store_true", help="replace a supervisor that ends right now")
     args = parser.parse_args(argv)
     state = state_dir()
     state.mkdir(parents=True, exist_ok=True)
     lock = None
     if not args.observe:
         # Atomic: of two supervisors started at once, exactly one gets the lock.
-        lock = try_supervisor_lock(state)
+        # A client that asks "is one running?" holds the lock for an instant, so one refusal is not an answer.
+        until = time.monotonic() + (30.0 if args.takeover else 1.0)
+        while (lock := try_supervisor_lock(state)) is None and time.monotonic() < until:
+            time.sleep(0.2)
         if lock is None:
             print("link supervisor already running; this one exits", flush=True)
             return 0
+    modes = [*(["--tunnel-mode", args.tunnel_mode] if args.tunnel_mode else []),
+             *(["--no-mjpeg-forward"] if args.no_mjpeg_forward else [])]
     try:
+        if args.takeover:
+            time.sleep(10.0)  # whatever ended the last one may need a moment; never a tight crash loop
         Runner(state, observe_only=args.observe, tunnel_mode=args.tunnel_mode,
                mjpeg_forward=False if args.no_mjpeg_forward else None).run()
+    except Exception:
+        if not args.observe:
+            _spawn_supervisor(state, "--takeover", *modes)
+        raise
     finally:
         release_supervisor_lock(lock)
     return 0

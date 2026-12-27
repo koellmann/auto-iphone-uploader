@@ -58,3 +58,39 @@ def no_pause_between_space_reads(monkeypatch):
     from video_drop import server
 
     monkeypatch.setattr(server, "SPACE_READ_PAUSE", 0.0)
+
+
+LIVE_PORTS = {27015, 8100, 9100, 28100, 4748}  # Apple's USB program, the driver, its stream, go-ios, the app
+LIVE_COMMANDS = ("taskkill", "schtasks", "explorer", "pnputil", "sc", "net")
+
+
+@pytest.fixture(autouse=True)
+def hands_off_the_real_phone_link(monkeypatch):
+    """No test reaches the phone link that may be posting on this PC right now.
+
+    A test that forgets a mock fails here instead of ending Apple's USB program under a running post.
+    """
+    import socket
+    import subprocess
+
+    from video_drop import apple_usb
+
+    connect, popen = socket.socket.connect, subprocess.Popen.__init__
+
+    def guarded_connect(self, address):
+        if isinstance(address, tuple) and address[1] in LIVE_PORTS:
+            raise ConnectionRefusedError(f"a test may not reach the live port {address[1]}")
+        return connect(self, address)
+
+    def program(command):
+        first = command if isinstance(command, str) else command[0]
+        return os.path.basename(str(first)).lower().removesuffix(".exe")
+
+    def guarded_popen(self, args, *rest, **kwargs):
+        if program(args) in LIVE_COMMANDS or program(args) == "ios":
+            raise AssertionError(f"a test may not run {program(args)}: mock it")
+        return popen(self, args, *rest, **kwargs)
+
+    monkeypatch.setattr(socket.socket, "connect", guarded_connect)
+    monkeypatch.setattr(subprocess.Popen, "__init__", guarded_popen)
+    monkeypatch.setattr(apple_usb, "restart", lambda *a, **k: "not in a test")

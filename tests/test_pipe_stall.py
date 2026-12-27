@@ -392,9 +392,9 @@ class RunnerPlumbingTests(unittest.TestCase):
             self.assertEqual(runner.last_pipe["ms"], 4001)
 
     def test_helper_steps_go_through_the_helper_and_report_to_the_decider(self):
-        from video_drop import usb_helper
+        from video_drop import apple_usb, usb_helper
 
-        with TemporaryDirectory() as tmp:
+        with TemporaryDirectory() as tmp, mock.patch.object(apple_usb, "has_service", lambda: True):
             runner = self.runner(Path(tmp))
             runner.decider.ladder = {"step": "service", "since": 0.0, "sent": True, "steps": []}
             calls = []
