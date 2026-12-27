@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from . import core
 from .core import threads_post_refusal
+from .direct_route import CROSSPOST_NOTE, WAITING_NOTE
 
 MODES = ("post_now", "schedule")
 # Flows the phone worker runs now, in order, per mode. TikTok in Schedule is posted at the slot.
@@ -77,6 +78,7 @@ def plan(release: dict, mode: str) -> list[dict]:
     """
     by_platform = {d["platform"]: d for d in release["destinations"]}
     carried = list(release.get("instagramCrossposts", []))
+    direct, uploads = release.get("directPlatforms", ()), release.get("directPosts", {})
     rows = []
 
     def row(platform: str, state: str, note: str = "", *, run: bool = False, via: str | None = None) -> None:
@@ -90,12 +92,21 @@ def plan(release: dict, mode: str) -> list[dict]:
         if destination["status"] != "pending":
             state = DONE.get(destination["status"], "needs_you")
             # ``carried`` is what Instagram's recorded tap carried once it happened (core keeps it).
-            row(platform, state, UNCONFIRMED_NOTE.format(apps=name(platform)) if state == "unconfirmed" else "",
+            sent_here = uploads.get(platform, {})
+            row(platform, state, sent_here["note"] if sent_here.get("sent") else
+                UNCONFIRMED_NOTE.format(apps=name(platform)) if state == "unconfirmed" else "",
                 via="instagram" if platform in carried else None)
+            continue
+        if platform in direct:
+            row(platform, **{key: uploads.get(platform, {"state": "ready", "note": WAITING_NOTE})[key] for key in ("state", "note")})
+            rows[-1]["direct"] = True
             continue
         if platform in carried:
             row(platform, "with_instagram", f"Goes out with Instagram's upload through its “Also share on…” "
                                             f"{name(platform)} switch.", via="instagram")
+        elif platform in ("facebook", "threads") and "instagram" in direct and not (
+                platform == "threads" and release.get("threadsSeparatePost")):
+            row(platform, "needs_you", CROSSPOST_NOTE)
         elif platform == "facebook":
             row(platform, "needs_you", "The Facebook crosspost is off in Settings, so nothing is sent to "
                                        "Facebook. Turn it on, or post it yourself and confirm it here.")
@@ -189,6 +200,6 @@ def progress(release: dict, action: dict | None = None) -> list[dict]:
             r["note"] = step["message"]
         if pending and r["platform"] in release.get("slotPosts", {}):
             slot_row(r, release["slotPosts"][r["platform"]])
-        if r["state"] == "queued" and not live:
+        if r["state"] == "queued" and not live and not r.get("direct"):
             r["state"] = "ready"  # nothing is queued until the button is pressed
     return rows

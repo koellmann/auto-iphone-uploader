@@ -9,6 +9,7 @@ from pathlib import Path
 from .analyze import safe_tag
 from .accounts import PLATFORMS, same_account
 from .timezones import pc_time_zone, zone
+from . import direct_route
 
 DESTINATIONS = PLATFORMS
 TIMED_DESTINATIONS = frozenset(DESTINATIONS)
@@ -72,13 +73,16 @@ RECEIPT_CHOICES = ("posted", "scheduled")
 MANUAL_EVENTS = frozenset({"receipt_manual", "manual_intervention"})
 # Receipts the app read back from the native app itself.
 APP_RECEIPT_EVENTS = frozenset({"native_schedule_observed", "native_post_observed"})
-# Receipts scripts/phone_receipts.py reads back from the native apps and hands to
+# Receipts scripts/phone_receipts.py reads back from the native apps, or video_drop/direct
+# from the platform's official API for a post this PC uploaded, handed to
 # Store.record_receipt as an evidence JSON, keyed by (platform, choice). Each value is the
 # evidence's "verification" (video_drop/receipts.py). Facebook's crosspost is confirmed the
 # same way once its Meta Business Suite screens are recorded (receipts.ROUTES): a carried
 # crosspost keeps its own receipt, in Post now and in Schedule.
 NATIVE_RECEIPT_VERIFICATIONS = {
-    ("instagram", "posted"): frozenset({"instagram_profile_count_newest_tile_first_frame"}),
+    ("youtube", "posted"): frozenset({"youtube_api_read_back"}),
+    ("youtube", "scheduled"): frozenset({"youtube_api_read_back"}),
+    ("instagram", "posted"): frozenset({"instagram_profile_count_newest_tile_first_frame", "instagram_api_read_back"}),
     ("threads", "posted"): frozenset({"threads_profile_newest_caption"}),
     ("facebook", "posted"): frozenset({"facebook_page_reels_newest_caption_first_frame"}),
     ("facebook", "scheduled"): frozenset({"facebook_page_reels_scheduled_caption_slot"}),
@@ -254,7 +258,7 @@ class Store:
             );
             CREATE UNIQUE INDEX IF NOT EXISTS one_scheduled_slot
               ON release(scheduled_at) WHERE scheduled_at IS NOT NULL AND status != 'discarded';
-        """)
+        """ + direct_route.SCHEMA)
         if any(row[1] == "one_draft_release" for row in self.db.execute("PRAGMA index_list('release')")):
             self.db.execute("DROP INDEX one_draft_release")
         if "visibility" not in {row[1] for row in self.db.execute("PRAGMA table_info(destination)")}:
@@ -325,6 +329,8 @@ class Store:
         result = dict(row)
         result["destinations"] = [dict(item) for item in self.db.execute("SELECT * FROM destination WHERE release_id=? ORDER BY id", (release_id,))]
         checks = self.phone_checks()
+        result["directPlatforms"] = direct_route.platforms(self.db, result)
+        result["directPosts"] = direct_route.posts(self.db, release_id)
         result["instagramCrossposts"] = self._instagram_crossposts(result, checks)
         result["threadsSeparatePost"] = (result["delivery_mode"] == "post_now" and checks["threadsSeparatePost"]
                                          and "threads" not in result["instagramCrossposts"])
@@ -342,6 +348,8 @@ class Store:
                 AND platform='instagram' AND kind='unconfirmed' ORDER BY id DESC LIMIT 1""", (release["id"],)).fetchone()
             if row and row[0] is not None:
                 return json.loads(row[0])
+        if "instagram" in release["directPlatforms"]:
+            return []
         carried = [platform for platform in CROSSPOSTED_BY_INSTAGRAM.get(release["delivery_mode"], ())
                    if checks[CROSSPOST_SETTINGS[platform]]]
         # The linked Facebook page belongs to the default Instagram account. Another account shares
@@ -888,7 +896,8 @@ class Store:
             if not handle(evidence.get("account")) or handle(evidence.get("account")) != handle(destination["account"]):
                 raise ValueError("Receipt evidence account does not match this destination's account")
             now = utc_now().isoformat()
-            self.db.execute("UPDATE destination SET status=?,updated_at=? WHERE id=?", (choice, now, destination["id"]))
+            self.db.execute("UPDATE destination SET status=?,external_url=?,updated_at=? WHERE id=?",
+                            (choice, str(evidence.get("link") or destination["external_url"]), now, destination["id"]))
             included = [d for d in self._included(release) if d["id"] != destination["id"]]
             included.append({**destination, "status": choice})
             remaining = [d for d in included if d["status"] not in RECEIPT_CHOICES]

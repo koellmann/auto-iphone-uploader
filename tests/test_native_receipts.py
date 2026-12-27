@@ -114,7 +114,7 @@ class NativeReceiptTests(unittest.TestCase):
         other = tempfile.TemporaryDirectory()
         self.addCleanup(other.cleanup)
         cases = {
-            "not connected for youtube": ("youtube", self.write(release_id, "instagram", INSTAGRAM).as_uri()),
+            "not connected for tiktok": ("tiktok", self.write(release_id, "instagram", INSTAGRAM).as_uri()),
             "file: URI": ("instagram", "https://instagram.com/p/unverified"),
             "under this app's state folder": ("instagram", self.write(release_id, "instagram", INSTAGRAM,
                                                                        folder=Path(other.name)).as_uri()),
