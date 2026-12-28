@@ -76,6 +76,10 @@ def _state(bundle: str) -> int | None:
     return value if isinstance(value, int) else None
 
 
+def counts_as_front(bundle: str) -> bool:
+    return _state(bundle) == FOREGROUND
+
+
 def in_front() -> bool | None:
     """Is an app this run expects in front? None when that cannot be told."""
     if not _expected:

@@ -489,7 +489,7 @@ def queue_phone_post(release_id: int, platform: str, *, slot: SlotPost | None = 
                                  f"{' and '.join(map(platform_name, earlier))} first. Nothing was posted.")
             if sync_refusal := source_refusal(release):
                 raise ValueError(sync_refusal)
-            ensure_phone_room(release)
+            room_checked = ensure_phone_room(release)
             check_inputs(store, release_id, platform, "post_now")
             if slot is not None and not store.mark_slot_post(release_id, platform, slot.slot, "slot_post_queued"):
                 raise ValueError("This slot was already attempted; check the account before any retry")
@@ -500,7 +500,7 @@ def queue_phone_post(release_id: int, platform: str, *, slot: SlotPost | None = 
         result = {"status": "running", "platform": platform, "releaseId": release_id,
                   "message": (f"Posting {platform_name(platform)} at its slot" if slot else
                               f"Preparing the confirmed video in {platform_name(platform)}")}
-        started = dict(result)
+        started, video = dict(result), release
         if slot is None:
             retry_queue.begin(STATE, release, "post_now", [platform], clock(), single=True, again=again)
         write_phone_action(result)
@@ -521,6 +521,8 @@ def queue_phone_post(release_id: int, platform: str, *, slot: SlotPost | None = 
             if link.get("state") != "ready":
                 raise link_lost(link, "Nothing was posted.")
             write_phone_action({**started, "link": link_brief(link)})
+            if not room_checked:
+                ensure_phone_room(video)
             reached = True
             outcome = run_flow(release_id, platform, "post_now", slot=slot)
             retry_queue.settled(STATE, release_id, platform)
@@ -601,11 +603,12 @@ def queue_release_run(release_id: int, mode: str, *, only: list[str] | None = No
                 raise ValueError(refusal)
             rows = release_run.plan(release, mode)
             platforms = [p for p in release_run.runnable(rows) if only is None or p in only]
+            room_checked = True
             if platforms:
                 # The phone gets the video over USB or from the cloud: refuse on the PC, not on the phone.
                 if sync_refusal := source_refusal(release):
                     raise ValueError(sync_refusal)
-                ensure_phone_room(release)
+                room_checked = ensure_phone_room(release)
                 for platform in platforms:
                     check_inputs(store, release_id, platform, mode)
                 direct.enqueue(store, release, release["directPlatforms"])
@@ -621,11 +624,12 @@ def queue_release_run(release_id: int, mode: str, *, only: list[str] | None = No
         retry_queue.begin(STATE, release, mode, platforms, utc_now(), again=only is not None)
         write_phone_action(result)
         PHONE_ACTION_RUNNING = True
-    PHONE_POOL.submit(run_release_steps, release_id, mode, platforms, steps)
+    PHONE_POOL.submit(run_release_steps, release_id, mode, platforms, steps, room_checked)
     return result
 
 
-def run_release_steps(release_id: int, mode: str, platforms: list[str], steps: list[dict]) -> dict:
+def run_release_steps(release_id: int, mode: str, platforms: list[str], steps: list[dict],
+                      room_checked: bool = True) -> dict:
     """The phone worker's half of queue_release_run. Callers hold PHONE_ACTION_RUNNING."""
     global PHONE_ACTION_RUNNING
     by_platform = {step["platform"]: step for step in steps}
@@ -691,6 +695,8 @@ def run_release_steps(release_id: int, mode: str, platforms: list[str], steps: l
             try:
                 if link.get("state") != "ready":
                     raise link_lost(link, f"Nothing was sent to {name}.")
+                if not room_checked:
+                    room_checked = ensure_phone_room(release)
                 reached = True
                 step["message"] = f"Scheduling in {name}" if mode == "schedule" else f"Posting in {name}"
                 save(link=link_brief(link), message=step["message"])
@@ -1201,15 +1207,14 @@ def copied_over_usb(release: dict) -> bool:
             and record.get("size") == release["file_size"])
 
 
-def ensure_phone_room(release: dict) -> None:
-    """The storage pre-check. When the phone does not answer, say what the phone link is doing
-    (the supervisor's own words: recovering, unlock, replug) instead of a blanket "reconnect"."""
+def ensure_phone_room(release: dict) -> bool:
+    """The storage pre-check. A phone that is away never refuses a post: False means the post waits
+    in the queue and the run has to check the room once the phone is there."""
     free = measured_phone_space()
-    if free is None:
-        status = link_supervisor.read_status(STATE)
-        if status.get("state") != "ready":
-            raise ValueError(link_refusal(status, "Nothing was posted."))
+    if free is None and link_supervisor.read_status(STATE).get("state") != "ready":
+        return False
     ensure_room(release["file_size"], free, on_phone=copied_over_usb(release))
+    return True
 
 
 def source_refusal(release: dict) -> str | None:

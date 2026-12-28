@@ -160,9 +160,12 @@ the server when the phone is free.
 
 A platform that still stops before its final tap does not hold up the others.
 It waits in `.state/retry-queue.json` and is tried again after 5, 15, 45 and
-120 minutes, also after a restart of the app or the PC, for 12 hours at most
-and only with the exact text you approved. Each waiting platform shows one
-line: when it is tried again, or what only you can do.
+120 minutes, also after a restart of the app or the PC, and only with the exact
+text you approved. A phone that is away uses up none of these tries: the post
+waits until the phone is back. After 12 hours nothing goes out by itself any
+more; the post stays in the list and asks you to press the button again. Each
+waiting platform shows one line: when it is tried again, or what only you can
+do. "Cancel waiting posts" takes them out.
 
 The phone is yours first. Before every touch the run checks that the app it
 expects is in front (`video_drop/phone_owner.py`). When you take the phone, the

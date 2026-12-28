@@ -74,7 +74,7 @@ def _check_write(path) -> None:
         return
     text = os.path.normcase(os.path.realpath(os.fsdecode(path).removeprefix("\\\\?\\")))
     if text.startswith(WRITABLE) or "__pycache__" in text or re.split(r"[\\/]", text)[-1] in ("nul", "null") or \
-            text + os.sep in WRITABLE:
+            text + os.sep in WRITABLE or "\\$extend\\$deleted\\" in text:  # Windows: a file another test run is deleting
         return
     refuse(f"write {text}")
 
@@ -210,6 +210,7 @@ def no_repair_on_a_real_phone(request, monkeypatch):
     monkeypatch.setattr(phone_receipts, "release_frozen_app", lambda ios: False)
     monkeypatch.setattr(phone_youtube, "recover_link", lambda: True)
     monkeypatch.setattr(repair, "quit_apps", lambda bundles: None)
+    monkeypatch.setattr(repair, "close_floating_video", lambda: None)
     monkeypatch.setattr(repair, "keep_evidence", lambda exc, **_: None)
     monkeypatch.setattr(youtube_nav, "exit_by_icon", lambda phone: False)
     monkeypatch.setattr(phone_owner, "taken", lambda: False)

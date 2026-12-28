@@ -77,7 +77,8 @@ def settled(state: Path, release_id: int, platform: str) -> None:
 def stopped(state: Path, release_id: int, platform: str, exc: Exception, now: datetime, *,
             started: bool = True) -> dict | None:
     """Decide what a stop before the final tap means. ``started``: the platform's app was reached,
-    so the stop uses up one of the later tries. Returns the entry, None when there is none."""
+    so the stop uses up one of the later tries. A lost phone never does: it only makes the next
+    try come later. Returns the entry, None when there is none."""
     with _lock:
         data = _load(state)
         entry = data.get(_key(release_id, platform))
@@ -86,13 +87,16 @@ def stopped(state: Path, release_id: int, platform: str, exc: Exception, now: da
         kind = repair.cause(exc)
         entry["why"] = repair.plain(exc)
         waiting_only = kind == "in use" or kind == "link" and not started
-        entry["tries"] += not waiting_only
+        dropped = kind == "link" and started
+        entry["drops"] = entry.get("drops", 0) + dropped
+        entry["tries"] += not (waiting_only or dropped)
         if (kind in ("owner", "bug") or entry["tries"] > len(DELAYS)
                 or now - datetime.fromisoformat(entry["since"]) > GIVE_UP):
             entry["waits"], entry["nextAt"] = "owner", ""
         else:
             entry["waits"] = {"in use": "free", "link": "time" if started else "link"}.get(kind, "time")
-            delay = SOON if waiting_only else timedelta(minutes=DELAYS[entry["tries"] - 1])
+            count = min(entry["drops"], len(DELAYS)) if dropped else entry["tries"]
+            delay = SOON if waiting_only else timedelta(minutes=DELAYS[count - 1])
             entry["nextAt"] = (now + delay).isoformat()
         _save(state, data)
         return entry

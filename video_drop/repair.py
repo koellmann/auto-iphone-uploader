@@ -212,6 +212,20 @@ def quit_apps(bundles: tuple[str, ...]) -> None:
                 pass
 
 
+def close_floating_video() -> None:
+    """With the Home Screen in front, quit a video app that still counts as in front: its video
+    floats over every other app, covers their controls and hides who really is in front."""
+    from .phone import config, device
+    from .phone_link import upload_pending
+
+    floating = [bundle for bundle in config.AX_VIDEO_APPS if phone_owner.counts_as_front(bundle)]
+    if floating:
+        time.sleep(2.0)  # an app that was only just left counts as in front for over a second
+    for bundle in floating:
+        if phone_owner.counts_as_front(bundle) and not upload_pending(bundle):
+            device.kill_app(bundle)
+
+
 def keep_evidence(exc: BaseException, *, picture: bool) -> None:
     failure_capture.snap(exc, again=True, picture=picture)
 

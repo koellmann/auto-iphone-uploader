@@ -28,8 +28,6 @@ def youtube_input(store: Store, release_id: int) -> dict:
     if not destination["account"] or not destination["title"] or not destination["description"]:
         raise ValueError("YouTube account, title, and description are required")
     tags = [tag.strip() for tag in destination["tags"].split(",") if tag.strip()]
-    if not tags:
-        raise ValueError("YouTube tags are required")
     return {"releaseId": release_id, "filename": source.name, "sizeBytes": release["file_size"],
             "expectedAccount": account, "title": destination["title"],
             "description": destination["description"], "tags": tags,
