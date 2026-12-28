@@ -71,9 +71,11 @@ def _check_address(address) -> None:
         refuse(f"reach {address[0]}:{address[1]}")
 
 
-def _check_write(path) -> None:
+def _check_write(path, dir_fd: int = -1) -> None:
     if isinstance(path, int) or path is None:
         return
+    if dir_fd >= 0:  # Linux: shutil.rmtree names each file relative to an open folder
+        path = os.path.join(os.readlink(f"/proc/self/fd/{dir_fd}"), os.fsdecode(path))
     text = os.path.normcase(os.path.realpath(os.fsdecode(path).removeprefix("\\\\?\\")))
     if text.startswith(WRITABLE) or "__pycache__" in text or re.split(r"[\\/]", text)[-1] in ("nul", "null") or \
             text + os.sep in WRITABLE or "\\$extend\\$deleted\\" in text:  # Windows: a file another test run is deleting
@@ -91,7 +93,9 @@ def _watch_live_calls(event: str, args: tuple) -> None:
         database = os.fsdecode(args[0])
         if database not in MEMORY_DATABASES and "mode=ro" not in database and "mode=memory" not in database:
             _check_write(re.sub(r"^file:/*(?=[A-Za-z]:|/)", "", database).split("?")[0])
-    elif event in ("os.remove", "os.mkdir", "os.rmdir", "os.truncate", "shutil.rmtree"):
+    elif event in ("os.remove", "os.mkdir", "os.rmdir"):
+        _check_write(args[0], args[-1])
+    elif event in ("os.truncate", "shutil.rmtree"):
         _check_write(args[0])
     elif event in ("os.rename", "shutil.move"):
         _check_write(args[0])
@@ -109,6 +113,9 @@ def _watch_live_calls(event: str, args: tuple) -> None:
         # Python garbles the command line in this event; subprocess already reported it properly.
         if os.path.basename(sys._getframe(1).f_code.co_filename) != "subprocess.py":
             refuse("start a program")
+    elif event in ("os.posix_spawn", "os.kill") and \
+            os.path.basename(sys._getframe(1).f_code.co_filename) == "subprocess.py":
+        return  # subprocess starting or ending its own child, whose start was checked above
     elif event in ("os.system", "os.startfile", "os.startfile/2", "os.exec", "os.spawn", "os.posix_spawn"):
         refuse(f"start {args[0]}")
     elif event == "os.kill":
