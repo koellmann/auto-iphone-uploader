@@ -71,6 +71,9 @@ never does, and how to check the code you run is the code published here.
 - The YouTube runner asks the iPhone to open `youtube://www.youtube.com/feed/library`,
   YouTube's own app link to its You page. The phone's YouTube app handles it;
   this computer never requests that address.
+- The TikTok runner asks the iPhone to open `https://www.tiktok.com/@<your account>`,
+  the profile link that the phone's TikTok app opens; this computer never
+  requests that address.
 - The phone driver is part of this repository (`video_drop/phone/`, copied
   from [SideTap](https://github.com/ucsandman/SideTap), MIT; provenance and
   every change in `video_drop/phone/VENDORED.md`). Nothing is imported from a

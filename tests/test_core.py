@@ -352,7 +352,7 @@ class VideoDropTests(unittest.TestCase):
         uncertain = self.store.mark_unconfirmed(id_, "youtube")
         self.assertEqual(uncertain["status"], "needs_check")
         self.assertEqual(uncertain["destinations"][0]["status"], "unconfirmed")
-        with self.assertRaisesRegex(ValueError, "verification is not connected"):
+        with self.assertRaisesRegex(ValueError, "must be the file: URI"):
             self.store.record_receipt(id_, "youtube", "https://youtube.com/shorts/example")
         self.assertEqual(self.store.release(id_)["destinations"][0]["status"], "unconfirmed")
         with self.assertRaisesRegex(ValueError, "after platform work starts"):

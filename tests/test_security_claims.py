@@ -10,7 +10,9 @@ LOOPBACK = {"127.0.0.1", "localhost", "{host}"}
 # Documented in SECURITY.md: a clicked link to this repository, never requested by the app.
 CLICKED_LINKS = {("web/index.html", "github.com"),
                  # A youtube:// app link the iPhone opens in the YouTube app; this computer never requests it.
-                 ("scripts/phone_youtube.py", "www.youtube.com")}
+                 ("scripts/phone_youtube.py", "www.youtube.com"),
+                 # A profile link the iPhone opens in the TikTok app; this computer never requests it.
+                 ("scripts/phone_tiktok.py", "www.tiktok.com")}
 
 # Documented in SECURITY.md: the official upload APIs, used only for accounts the owner signed in.
 UPLOAD_APIS = {("video_drop/direct/youtube.py", "oauth2.googleapis.com"),

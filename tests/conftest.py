@@ -19,6 +19,8 @@ os.environ["VIDEO_DROP_STATE"] = TEST_STATE
 atexit.register(shutil.rmtree, TEST_STATE, ignore_errors=True)
 
 TESTS = Path(__file__).resolve().parent
+# pytest would create this in a fresh checkout after the write guard below is on, and be refused.
+(TESTS.parent / ".pytest_cache").mkdir(exist_ok=True)
 WRITABLE = tuple(os.path.normcase(os.path.realpath(folder)) + os.sep
                  for folder in (tempfile.gettempdir(), TESTS.parent / ".pytest_cache"))
 MEDIA_PROGRAMS = {"ffmpeg", "ffprobe", "git"}

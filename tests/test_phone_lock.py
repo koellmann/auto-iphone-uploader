@@ -77,6 +77,7 @@ class ServerLockTests(unittest.TestCase):
                                                       encoding="utf-8")
             with patch.object(server, "STATE", state), patch.object(server, "TEST_MODE", False), \
                     patch.object(server, "PHONE_ACTION_RUNNING", False), \
+                    patch.object(server.direct, "start", return_value=None), \
                     patch.object(server.phone_lock, "holder", lambda s: "TikTok"):
                 with self.assertRaisesRegex(server.PhoneBusy, "in use by TikTok"):
                     server.queue_phone_post(1, "youtube")
