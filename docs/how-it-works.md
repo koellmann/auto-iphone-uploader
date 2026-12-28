@@ -4,6 +4,8 @@ The details behind the [README](../README.md). All social-platform uploads,
 schedules, and receipt checks run through the connected iPhone with the
 app's own driver (`video_drop/phone/`, go-ios plus WebDriverAgent). The local
 browser page is only an editor; no platform website is an upload fallback.
+YouTube and Instagram accounts you sign in for it upload from the PC instead,
+through the official APIs: [direct-uploads.md](direct-uploads.md).
 
 ## Setup checklist
 
@@ -66,9 +68,8 @@ dead route alone for five minutes before one daemon restart, and reports
 `needs-replug` when nothing else helps. When WDA and lockdown both stop
 answering while Windows still lists the phone (a USB *pipe stall*,
 `video_drop/pipe_stall.py`), it skips the Home press and walks a recovery
-ladder instead: wait 30 s, restart Apple Mobile Device Service, restart the
-iPhone's USB device node, each verified by lockdown answering again, and only
-then `needs-replug`. The two privileged steps go through the USB
+ladder instead: ask for the unlock and wait 30 s, reconnect the iPhone's USB
+port once, and only then `needs-replug`. The reconnect goes through the USB
 recovery helper ([usb-recovery-helper.md](usb-recovery-helper.md)). Status is in `.state/link-status.json`
 (the editor's Phone panel reads it through `/api/link`), every decision in
 `.state/link-events.jsonl`. Runners call `phone_link.wait_ready()` before the
@@ -145,8 +146,30 @@ release: YouTube, then Instagram through Edits with the Facebook and Threads
 crossposts from **Settings → Post now**, then TikTok, and a separate Threads
 post only when the Threads crosspost is off and that option is on. Each
 destination stays unconfirmed after the final tap until its receipt is
-checked, and the app never retries a final tap automatically. In Schedule
-mode the YouTube and Instagram runners enter the reserved slot in each app's
+checked, and the app never retries a final tap automatically.
+
+Everything before the final tap is repeatable, and `video_drop/repair.py`
+repeats it for all platforms in one way: a lost link is waited for; an unknown
+screen or a leftover composer is answered by quitting the app and starting the
+preparation again, three times at most, with more patience and another route.
+Only a composer this app opened itself is discarded; a draft it does not know
+is left for you. Low Power Mode, Auto-Lock, Do Not Disturb and rotation are
+helpers: when one cannot be set, the run goes on and says so. Changed settings
+are noted in `.state/phone-restore.json` and put back by the next run or by
+the server when the phone is free.
+
+A platform that still stops before its final tap does not hold up the others.
+It waits in `.state/retry-queue.json` and is tried again after 5, 15, 45 and
+120 minutes, also after a restart of the app or the PC, for 12 hours at most
+and only with the exact text you approved. Each waiting platform shows one
+line: when it is tried again, or what only you can do.
+
+The phone is yours first. Before every touch the run checks that the app it
+expects is in front (`video_drop/phone_owner.py`). When you take the phone, the
+run stops at once, takes no screenshot, and prepares again when the phone is
+locked or its picture has not changed for three minutes.
+
+In Schedule mode the YouTube and Instagram runners enter the reserved slot in each app's
 own scheduler ([native-scheduling.md](native-scheduling.md)); Threads has no
 native schedule runner yet and stays pending.
 

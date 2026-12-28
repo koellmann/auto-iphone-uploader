@@ -532,9 +532,19 @@ def fix_input(
             "signing",
             f"re-signing WDA as {bundleid or 'its own id'} (nested .xctest incl.)",
         )
-        device.sign_app(
-            WDA_IPA, p12_path, pending, p12password=p12_password, bundleid=bundleid
-        )
+        for attempt in range(6):
+            try:
+                device.sign_app(
+                    WDA_IPA, p12_path, pending, p12password=p12_password, bundleid=bundleid
+                )
+                break
+            except device.DeviceError as exc:
+                # The profile lands on the phone before Sideloadly's own install of the
+                # same app ends, and iOS refuses a second install until it does.
+                if "Coordinator found for" not in str(exc) or attempt == 5:
+                    raise
+                progress("signing", "Sideloadly is still installing - trying again")
+                time.sleep(5)
         os.replace(pending, PROFILE_PATH)  # signed and installed: commit
 
         progress("up", "asking the link supervisor to start WDA")

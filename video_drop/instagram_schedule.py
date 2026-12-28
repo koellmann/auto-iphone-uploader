@@ -17,6 +17,8 @@ from PIL import Image, ImageChops, ImageStat
 
 from .phone_ui import PhoneLayout
 
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
 
 MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 
@@ -27,7 +29,7 @@ def first_frame(source: Path) -> Image.Image:
         result = subprocess.run(
             ["ffmpeg", "-v", "error", "-nostdin", "-i", str(source),
              "-frames:v", "1", "-f", "image2pipe", "-vcodec", "mjpeg", "-"],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, timeout=45,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, timeout=45, creationflags=NO_WINDOW,
         )
         return Image.open(BytesIO(result.stdout)).convert("RGB")
     except FileNotFoundError as exc:
@@ -45,7 +47,7 @@ def sampled_frames(source: Path, every: float = 0.5, limit: int = 240, width: in
         result = subprocess.run(
             ["ffmpeg", "-v", "error", "-nostdin", "-i", str(source), "-vf", f"fps={1 / every},scale={width}:-2",
              "-frames:v", str(limit), "-f", "image2pipe", "-vcodec", "mjpeg", "-"],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, timeout=180,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, timeout=180, creationflags=NO_WINDOW,
         )
     except FileNotFoundError as exc:
         raise ValueError("ffmpeg is required to verify the Instagram cover") from exc

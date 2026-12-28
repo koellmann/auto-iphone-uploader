@@ -15,6 +15,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+from video_drop import repair  # noqa: E402
 from video_drop.media_color import edits_color_mode  # noqa: E402
 from video_drop.screens.snapshot import elements_from_tree  # noqa: E402
 from video_drop.core import Store, digest  # noqa: E402
@@ -43,6 +44,17 @@ def connect_sidetap() -> None:
     phone = phone_helpers
 
 
+# Every control this check looks at. Live runs look these up by id, never the whole screen.
+CONTROLS = ("user-switch-title-button", "profile-tab", "story-dismiss-button", "back-button", "BackButton",
+            "share-sheet-share-button", "Cancel", "Continue without saving", "Add once")
+
+
+def read(timeout: float = 0.0):
+    if share.pixels_only():
+        return share.still_named(CONTROLS, timeout, driver=phone)
+    return elements_from_tree(share.still_tree(timeout, driver=phone) if timeout else phone.ui_tree())
+
+
 def profile_handle(elements) -> str:
     """The active account from the profile header's account-switcher button.
 
@@ -53,6 +65,19 @@ def profile_handle(elements) -> str:
     if len(found) != 1 or not re.fullmatch(r"[A-Za-z0-9._]+", next(iter(found))):
         raise ValueError("Instagram profile header is missing or ambiguous; stop before Edits export")
     return "@" + next(iter(found)).casefold()
+
+
+def handle_by_pixels(expected: str) -> bool:
+    """Does the owner's own profile show ``expected`` as its title? The second way to read the header.
+
+    OCR can misread a letter, so this only ever confirms the approved account; it never names
+    another one."""
+    rows = _playing_rows()
+    height = PhoneLayout.from_info(phone.screen_info()).height
+    own = any(row["text"].strip().casefold().startswith(("edit profile", "share profile")) for row in rows)
+    title = [row for row in rows if row["y"] < 0.13 * height
+             and row["text"].strip().split(" ")[0].casefold() == expected.lstrip("@").casefold()]
+    return own and len(title) == 1
 
 
 def _playing_rows() -> list[dict]:
@@ -101,13 +126,13 @@ def open_instagram():
         try:
             if phone.current_app().get("bundleId") != INSTAGRAM:
                 raise ValueError("Instagram is not foreground")
-            return elements_from_tree(phone.ui_tree())
+            return read()
         except VideoSurfaceError:
             pass
     for _ in range(2):
         _leave_playing_screen()
         try:
-            return elements_from_tree(share.still_tree(driver=phone))
+            return read(timeout=15)
         except VideoSurfaceError:
             continue
     raise ValueError("Instagram kept playing video after two tries to reach the profile; "
@@ -126,13 +151,17 @@ def discard_composer(elements) -> bool:
     cancel = [e for e in elements if e.type == "Button" and e.name == "Cancel"]
     if len(cancel) != 1:
         raise ValueError("A reel composer is open without a single Cancel; stop before Edits export")
+    if not repair.composer_is_ours(INSTAGRAM):
+        raise repair.NeedsOwner("Instagram has a reel open that this app did not start; save or discard it in "
+                                "Instagram on the phone. Nothing was posted", look_again=True)
     phone.tap(cancel[0].x, cancel[0].y)
     time.sleep(1.5)
-    after = elements_from_tree(phone.ui_tree())
+    after = read()
     discard = [e for e in after if e.type == "Button" and e.label == "Continue without saving"]
     if len(discard) != 1:
         raise ValueError("Instagram did not offer to discard the open composer; stop before Edits export")
     phone.tap(discard[0].x, discard[0].y)
+    repair.composer_closed(INSTAGRAM)
     time.sleep(2.0)
     return True
 
@@ -142,12 +171,21 @@ def selected_instagram_account() -> str:
     # Instagram can reopen inside a story viewer, which has no tab bar.
     # It can also reopen inside a single Reel opened from the profile
     # ("Insights on Edits", "Boost", a back-button and no tab bar): go Back to the grid.
-    for _ in range(3):
+    # A restored composer can sit under its "Also share on..." page, itself under "Add to your story?".
+    for _ in range(5):
+        if any(e.type == "Button" and e.name == "Add once" for e in elements):
+            cancel = [e for e in elements if e.type == "Button" and e.name == "Cancel"]
+            if len(cancel) != 1:
+                break
+            phone.tap(cancel[0].x, cancel[0].y)
+            time.sleep(1.5)
+            elements = read()
+            continue
         if discard_composer(elements):
-            elements = elements_from_tree(phone.ui_tree())
+            elements = open_instagram()  # discarding lands on the feed, which can be playing
             continue
         dismiss = [e for e in elements if e.type == "Button" and e.name == "story-dismiss-button"]
-        back = [e for e in elements if e.type == "Button" and e.name == "back-button"]
+        back = [e for e in elements if e.type == "Button" and e.name in ("back-button", "BackButton")]
         has_tabs = any(e.type == "Button" and e.label == "Profile" for e in elements)             or any(e.name == "user-switch-title-button" for e in elements)
         if len(dismiss) == 1:
             target = dismiss[0]
@@ -157,12 +195,12 @@ def selected_instagram_account() -> str:
             break
         phone.tap(target.x, target.y)
         time.sleep(1.5)
-        elements = elements_from_tree(phone.ui_tree())
+        elements = read()
     profile = [e for e in elements if e.type == "Button" and e.label == "Profile"]
     if len(profile) == 1:
         phone.tap(profile[0].x, profile[0].y)
         time.sleep(1.5)
-        elements = elements_from_tree(phone.ui_tree())
+        elements = read()
     return profile_handle(elements)
 
 
@@ -180,22 +218,37 @@ def switcher_row(elements, handle: str):
 def ensure_instagram_account(expected: str) -> str:
     """Open the profile, and switch to ``expected`` through Instagram's own account switcher
     when another signed-in account is active. The header must then read ``expected``."""
-    actual = selected_instagram_account()
+    try:
+        actual = selected_instagram_account()
+    except ValueError:
+        if share.pixels_only() and handle_by_pixels(expected):
+            return expected.casefold()
+        raise
     if actual == expected.casefold():
         return actual
-    elements = elements_from_tree(phone.ui_tree())
+    elements = read()
     header = [e for e in elements if e.type == "Button" and e.name == "user-switch-title-button"]
     if len(header) != 1:
         raise ValueError("Instagram profile header is missing or ambiguous; stop before Edits export")
     phone.tap(header[0].x, header[0].y)
     time.sleep(1.5)
-    row = switcher_row(elements_from_tree(phone.ui_tree()), expected)
-    phone.tap(row.x, row.y)
+    if share.pixels_only():
+        # The row's control name also lists its notifications, so it is found by its text;
+        # the profile header read below proves the account.
+        rows = [r for r in _playing_rows() if r["text"].strip().casefold() == expected.lstrip("@").casefold()
+                and r["y"] > header[0].y + header[0].height]
+        if len(rows) != 1:
+            raise repair.NeedsOwner(f"Instagram account switcher shows {len(rows)} rows for {expected}; "
+                                    "sign that account in on the phone first", look_again=True)
+        phone.tap(rows[0]["x"], rows[0]["y"])
+    else:
+        row = switcher_row(read(), expected)
+        phone.tap(row.x, row.y)
     deadline = time.monotonic() + 15
     while True:
         time.sleep(1.5)
         try:
-            actual = profile_handle(elements_from_tree(phone.ui_tree()))
+            actual = profile_handle(read())
         except ValueError:
             actual = ""
         if actual == expected.casefold():

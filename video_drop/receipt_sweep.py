@@ -22,13 +22,14 @@ ATTEMPTS_FILE = "receipt-attempts.json"
 
 
 def unconfirmed(db) -> list[dict]:
-    """Every unconfirmed destination with the time of its final tap (its latest 'unconfirmed' event)."""
+    """Every unconfirmed destination the phone posted, with the time of its final tap (its latest 'unconfirmed' event)."""
     rows = db.execute("""
         SELECT d.release_id, d.platform, r.delivery_mode,
                (SELECT max(e.created_at) FROM event e WHERE e.release_id=d.release_id
                   AND e.platform=d.platform AND e.kind='unconfirmed')
         FROM destination d JOIN release r ON r.id=d.release_id
-        WHERE d.status='unconfirmed' ORDER BY d.release_id, d.id""").fetchall()
+        WHERE d.status='unconfirmed' AND NOT EXISTS (SELECT 1 FROM direct_post p WHERE p.release_id=d.release_id
+          AND p.platform=d.platform AND p.stage IN ('claimed','last','live')) ORDER BY d.release_id, d.id""").fetchall()
     return [{"releaseId": row[0], "platform": row[1], "mode": row[2], "since": row[3]} for row in rows if row[3]]
 
 

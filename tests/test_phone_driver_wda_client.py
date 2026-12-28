@@ -252,6 +252,53 @@ def test_actions_timeout_replaces_the_session_but_never_replays(wda):
     assert wda.session_id == "sess-2"
 
 
+def test_an_action_after_a_silent_one_is_refused_unsent_while_the_driver_still_hangs(wda, monkeypatch):
+    # WDA serves one request at a time: an action queued behind a stuck one would land later, on another screen.
+    import requests
+
+    wda.tap(1, 1)
+    FakeWDA.hanging_sessions = {"sess-1"}
+    wda.timeout = 0.3
+    with pytest.raises(WDAError):
+        wda.tap(10, 20)
+    assert wda_client.is_silent(wda.base_url)
+    sent, real = [], requests.Session.request
+
+    def stuck(self, method, url, **kwargs):
+        sent.append(url)
+        raise requests.exceptions.ReadTimeout("hang")
+
+    monkeypatch.setattr(requests.Session, "request", stuck)
+    with pytest.raises(wda_client.WDATimeout, match="not sent"):
+        wda.home()
+    assert sent == [wda.base_url + "/status"]
+    monkeypatch.setattr(requests.Session, "request", real)
+    wda.timeout = 5
+    wda.home()  # the driver answers again
+    assert not wda_client.is_silent(wda.base_url)
+
+
+def test_only_a_read_is_asked_again_after_a_dropped_connection(monkeypatch):
+    import requests
+
+    client = WDAClient(base_url="http://127.0.0.1:1", timeout=30)
+    client.session_id, client._last_gesture_ok = "s", time.monotonic()
+    monkeypatch.setattr(wda_client, "_RETRY_PAUSE", 0)
+    sent = []
+
+    def dropped(self, method, url, **kwargs):
+        sent.append((method, kwargs["timeout"]))
+        raise requests.exceptions.ConnectionError("reset")
+
+    monkeypatch.setattr(requests.Session, "request", dropped)
+    for act in (client.window_size, client.home, lambda: client.type_text("x" * 1200)):
+        with pytest.raises(WDAError):
+            act()
+    # Two short looks, one Home press, one text with the time the phone needs to type it.
+    assert sent == [("GET", 6.0), ("GET", 6.0), ("POST", 30), ("POST", 50.0)]
+    assert not (config.STATE_DIR / "long-request").exists()
+
+
 def test_a_session_replaced_after_the_timeout_is_adopted_not_evicted(wda):
     # unlock() mints a fresh session of its own, and the everyday sequence is
     # gesture times out -> human clicks Unlock -> human taps again. Minting a

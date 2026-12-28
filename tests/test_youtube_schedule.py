@@ -210,7 +210,7 @@ class EnterSlotTests(unittest.TestCase):
 
     def test_a_wrong_phone_date_stops_before_choosing(self):
         fake = FakeYouTube()
-        with self.assertRaisesRegex(ys.Stop, "iPhone's date differs"):
+        with self.assertRaisesRegex(yt.NeedsOwner, "iPhone's date differs"):
             patches = patched(fake)
             for patch in patches:
                 patch.start()
@@ -299,6 +299,7 @@ class FinalTapTests(unittest.TestCase):
                     mock.patch.object(yt, "open_source_file"), mock.patch.object(yt, "prepare_youtube"), \
                     mock.patch.object(ys, "enter_slot", return_value={"date": "d", "time": "t"}), \
                     mock.patch.object(yt, "screen", return_value=IDENTITY), \
+                    mock.patch.object(yt, "wait_for_upload", return_value=True), \
                     mock.patch.object(yt, "matches", return_value=[{"text": "Upload Short", "x": 220, "y": 886}]):
                 result = ys.run(release_id, db, commit=True, now=lambda: NOW)
             self.assertEqual(result["kind"], "unconfirmed")

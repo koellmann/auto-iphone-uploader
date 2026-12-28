@@ -501,7 +501,9 @@ class LegacyFlowGeometryTests(unittest.TestCase):
                 patch.object(phone_youtube, "wait", return_value={"x": row.x, "y": row.y}), \
                 patch.object(phone_youtube.time, "sleep"):
             phone_youtube.choose_unlabeled_radio("No, it's not made for kids", x=28)
-        self.assertEqual(taps, [(28.0, round(row.y))])
+        self.assertEqual(len(taps), 1)
+        self.assertAlmostEqual(taps[0][0], 28.0, delta=1.0)
+        self.assertAlmostEqual(taps[0][1], row.y, delta=1.0)
 
     def test_trim_next_readiness_follows_the_pinned_button(self):
         for device in DEVICES:

@@ -19,6 +19,7 @@ from urllib.request import Request, urlopen
 OLLAMA = os.environ.get("VIDEO_DROP_OLLAMA_URL", "http://127.0.0.1:11434")
 VISION_MODEL = os.environ.get("VIDEO_DROP_VISION_MODEL", "qwen2.5vl:7b")
 TEXT_MODEL = os.environ.get("VIDEO_DROP_TEXT_MODEL", "qwen3:14b")
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 UNSAFE_TAGS = {
     "political", "politics", "politicalcommentary", "election", "elections", "voter", "voters", "voting",
     "swingvoter", "swingvoters", "suburbanlife", "campaign",
@@ -42,7 +43,7 @@ def strip_sensitive_hashtags(text: str) -> str:
 def probe(path: Path) -> dict:
     process = subprocess.run(
         ["ffprobe", "-v", "error", "-show_format", "-show_streams", "-of", "json", str(path)],
-        capture_output=True, text=True, timeout=30, check=True,
+        capture_output=True, text=True, timeout=30, check=True, creationflags=NO_WINDOW,
     )
     data = json.loads(process.stdout)
     video = next((stream for stream in data.get("streams", []) if stream.get("codec_type") == "video"), None)
@@ -61,7 +62,7 @@ def frame(path: Path, second: float) -> bytes:
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-ss", str(max(0, second)),
         "-i", str(path), "-frames:v", "1", "-vf", "scale=1024:-2:force_original_aspect_ratio=decrease",
         "-f", "image2pipe", "-vcodec", "mjpeg", "-",
-    ], capture_output=True, timeout=45, check=True)
+    ], capture_output=True, timeout=45, check=True, creationflags=NO_WINDOW)
     if not process.stdout:
         raise ValueError("Could not extract a video frame")
     return process.stdout
@@ -75,7 +76,7 @@ def transcribe(path: Path) -> str:
         subprocess.run([
             "ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(path),
             "-vn", "-ac", "1", "-ar", "16000", str(audio),
-        ], capture_output=True, timeout=900, check=True)
+        ], capture_output=True, timeout=900, check=True, creationflags=NO_WINDOW)
         model = WhisperModel(os.environ.get("VIDEO_DROP_TRANSCRIPTION_MODEL", "small"),
                              device="cpu", compute_type="int8", local_files_only=True)
         segments, _ = model.transcribe(str(audio), beam_size=5, vad_filter=True,

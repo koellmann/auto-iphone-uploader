@@ -1315,6 +1315,7 @@ class StubClipboardClient:
 def test_helpers_get_and_set_clipboard(monkeypatch):
     stub = StubClipboardClient("initial")
     monkeypatch.setattr(helpers, "_client", stub)
+    monkeypatch.setattr(helpers.device, "detect_wda_bundle", lambda: None)
     assert helpers.get_clipboard() == "initial"
     helpers.set_clipboard("updated text")
     assert helpers.get_clipboard() == "updated text"
@@ -1460,7 +1461,9 @@ def test_guard_only_looks_at_listed_apps_and_clears_on_home(monkeypatch):
     assert stub.source_calls == 2
 
 
-def test_open_app_and_press_home_track_the_front_bundle(fast):
+def test_open_app_and_press_home_track_the_front_bundle(fast, monkeypatch):
+    monkeypatch.setattr(helpers.device, "foreground_springboard", lambda: False)
+
     class Launcher(StubPhone):
         def app_launch(self, bundle):
             self.launched = bundle

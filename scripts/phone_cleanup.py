@@ -44,19 +44,30 @@ def elements():
     return elements_from_tree(phone.ui_tree())
 
 
+def shown_tiles() -> dict[str, str] | None:
+    """The project tiles on screen, or None when Edits is not on its Projects list."""
+    if share.pixels_only():
+        if not phone.elements_by_ids(("projects-tab",)):
+            return None
+        prefix = edits_cleanup.TILE_PREFIX
+        return {name[len(prefix):]: label for name, label in phone.names_and_labels(
+            f'**/XCUIElementTypeCell[`name BEGINSWITH "{prefix}"`]')}
+    items = elements()
+    return edits_cleanup.tiles(items) if any(e.name == "projects-tab" for e in items) else None
+
+
 def open_projects() -> dict[str, str]:
     """Edits' Projects list, scrolled to its top; returns {project id: tile label}."""
     phone.open_app(EDITS_BUNDLE)
     time.sleep(3.0)
-    items = elements()
-    if not any(e.name == "projects-tab" for e in items):
+    shown = shown_tiles()
+    if shown is None:
         raise edits_cleanup.CleanupSkipped("Edits did not open on its Projects list; leaving Edits alone")
-    shown = edits_cleanup.tiles(items)
     layout = share.layout()
     for _ in range(TOP_SWIPES):
         phone.swipe(*layout.reference_point(220, 300), *layout.reference_point(220, 800), 0.4)
         time.sleep(1.0)
-        again = edits_cleanup.tiles(elements())
+        again = shown_tiles() or {}
         if again == shown:
             break
         shown = again
@@ -116,7 +127,7 @@ def run(release_id: int, db: Path, *, dry_run: bool = False, now=None) -> dict:
         return {"kind": "done", "releaseId": release_id, "cleanup": note["cleanup"]}
     share.connect_sidetap()
     phone = share.phone
-    phone.unlock()
+    share.wake(phone, "the Edits clean-up")
     share.layout(refresh=True)
     result: dict
     with share.busy("Edits cleanup", 120):

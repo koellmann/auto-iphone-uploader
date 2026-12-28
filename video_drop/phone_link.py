@@ -176,8 +176,9 @@ def upload_pending(bundle: str, state: Path | None = None, now: float | None = N
 
 def release_frozen_app(ios_path: str | None) -> None:
     if ios_path:
-        subprocess.run([ios_path, "launch", "com.apple.springboard"], capture_output=True, timeout=30,
-                       creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0)
+        with contextlib.suppress(subprocess.TimeoutExpired):  # the caller waits for the driver either way
+            subprocess.run([ios_path, "launch", "com.apple.springboard"], capture_output=True, timeout=15,
+                           creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0)
 
 
 def pixels(ios_path: str | None) -> bytes:
@@ -187,8 +188,11 @@ def pixels(ios_path: str | None) -> bytes:
         raise OSError("go-ios is not installed")
     with tempfile.TemporaryDirectory() as folder:
         out = Path(folder) / "shot.png"
-        subprocess.run([ios_path, "screenshot", "--output", str(out)], capture_output=True, timeout=30,
-                       creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0)
+        try:
+            subprocess.run([ios_path, "screenshot", "--output", str(out)], capture_output=True, timeout=10,
+                           creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0)
+        except subprocess.TimeoutExpired as exc:
+            raise OSError("go-ios gave no screenshot within 10s") from exc
         if not out.is_file() or out.stat().st_size == 0:
             raise OSError("go-ios screenshot failed; is the developer image mounted?")
         return out.read_bytes()
@@ -212,24 +216,47 @@ def busy(reason: str, seconds: float, *, linger: float = 0.0, state: Path | None
             link_supervisor.clear_busy(state)
 
 
+# Nothing a person can do in front of the phone ends these within one wait, so a caller hears it at once.
+NEEDS_LONGER = (link_supervisor.NEEDS_SIGNING,)
+
+
 def wait_ready(timeout: float = 180.0, *, poll: float = 3.0, status=wda_ready, sleep=time.sleep,
-               clock=time.monotonic, state: Path | None = None) -> dict:
+               clock=time.monotonic, state: Path | None = None, start=None) -> dict:
     """Block until the supervisor reports the link ready and WDA answers, or the timeout passes.
 
     Scripts call this before their first phone action instead of running
-    `phone-harness up` themselves. Returns the last supervisor status; check
-    ``["state"] == "ready"``. While no supervisor runs, WDA answering is enough.
+    `phone-harness up` themselves. Returns the last supervisor status. Either ``["state"] == "ready"``,
+    or ``["needs"]`` names what only a person can do (plug-in, unlock, trust, sign, replug, enable; "" while
+    the link still recovers by itself) and ``["message"]`` says it in words. While no supervisor runs, WDA
+    answering is enough; if WDA does not answer either, the supervisor is started.
     """
     deadline = clock() + timeout
-    last: dict = {}
+    asked = timeout <= 0  # a look is not a wait
     while True:
-        last = link_supervisor.read_status(state)
+        last = {"needs": "", **link_supervisor.read_status(state)}
         supervised = last.get("alive", False)
         if status() and (not supervised or last.get("state") == "ready"):
-            return {**last, "state": "ready"}
-        if clock() >= deadline:
+            return {**last, "state": "ready", "needs": ""}
+        if clock() >= deadline or last["needs"] in NEEDS_LONGER:
             return last
+        if not asked:
+            asked = True
+            where = state or link_supervisor.state_dir()
+            if not supervised:
+                (start or link_supervisor.ensure_running)(where)
+            link_supervisor.request_recovery(where)
         sleep(poll)
+
+
+@dataclass(frozen=True)
+class Recovery:
+    """True when the link is back; otherwise what only a person can do ("" when nothing is known)."""
+    ready: bool
+    needs: str = ""
+    message: str = ""
+
+    def __bool__(self) -> bool:
+        return self.ready
 
 
 def upload_linger(size_bytes: int) -> float:
@@ -239,8 +266,9 @@ def upload_linger(size_bytes: int) -> float:
 
 def recover(admin=None, *, status=link_ready, release=None, sleep=time.sleep, clock=time.monotonic,
             wait: float = 45.0, poll: float = 3.0, supervisor_state: Path | None = None,
-            supervised=None, start=None) -> bool:
-    """Return True once WDA answers. The last resort is the supervisor's job, never a restart from here.
+            supervised=None, start=None) -> Recovery:
+    """Return a true Recovery once WDA answers. The last resort is the supervisor's job, never a restart from here.
+    A false one carries the supervisor's named reason.
 
     First the frozen app is released and WDA given ``wait`` to answer. Then the
     supervisor is asked to look now (started first if nothing supervises the
@@ -250,23 +278,27 @@ def recover(admin=None, *, status=link_ready, release=None, sleep=time.sleep, cl
     fight this avoids.
     """
     if status():
-        return True
+        return Recovery(True)
     if release is not None:
         release()
-    deadline = clock() + wait
-    while clock() < deadline:
-        sleep(poll)
-        if status():
-            return True
     state = supervisor_state or link_supervisor.state_dir()
+
+    def answers(seconds: float) -> bool:
+        deadline = clock() + seconds
+        while clock() < deadline and link_supervisor.read_status(state).get("needs") not in NEEDS_LONGER:
+            sleep(poll)
+            if status():
+                return True
+        return False
+
+    if answers(wait):
+        return Recovery(True)
     if supervised is None:
         supervised = link_supervisor.supervisor_alive(supervisor_state)
     if not supervised:
         (start or link_supervisor.ensure_running)(state)
     link_supervisor.request_recovery(state)
-    deadline = clock() + wait * 3
-    while clock() < deadline:
-        sleep(poll)
-        if status():
-            return True
-    return False
+    if answers(wait * 3):
+        return Recovery(True)
+    last = link_supervisor.read_status(state)
+    return Recovery(False, last.get("needs", ""), last.get("message", ""))

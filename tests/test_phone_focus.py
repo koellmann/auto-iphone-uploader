@@ -351,6 +351,6 @@ class PreparationFailureCapture(unittest.TestCase):
         with mock.patch("video_drop.phone_awake.stay_awake", awake), \
                 mock.patch.object(phone_focus, "control_center_guard", broken), \
                 mock.patch("video_drop.failure_capture.snap", lambda exc: order.append("capture")):
-            with self.assertRaises(phone_focus.FocusError):
-                phone_focus.prepare_phone(object(), True)
-        self.assertEqual(order, ["capture", "cleanup"])
+            with phone_focus.prepare_phone(object(), True):
+                order.append("run")
+        self.assertEqual(order, ["capture", "run", "cleanup"])

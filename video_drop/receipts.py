@@ -364,10 +364,11 @@ def threads_switcher_button(elements) -> Element:
 
 
 def threads_switch_rows(elements) -> dict[str, Element]:
-    """{handle: its "Log in as @handle" Button} on the account-switcher sheet."""
+    """{handle: its Button} on the account-switcher sheet: "Log in as @handle", or on newer versions
+    "Threads profile, handle[, notifications]" (that sheet also lists "Instagram profile, ..." rows)."""
     rows = {}
     for e in elements:
-        match = re.fullmatch(r"Log in as @([A-Za-z0-9._]+)", e.label) if e.type == "Button" else None
+        match = re.fullmatch(r"(?:Log in as @|Threads profile, )([A-Za-z0-9._]+)(?:, .*)?", e.label) if e.type == "Button" else None
         if match:
             rows.setdefault(match.group(1).casefold(), []).append(e)
     if not rows:
@@ -378,11 +379,11 @@ def threads_switch_rows(elements) -> dict[str, Element]:
 
 
 def threads_active_switch_row(elements) -> str:
-    """The handle whose switcher row carries the check mark."""
+    """The handle whose switcher row carries the check mark, or on newer versions the value 1."""
     rows = threads_switch_rows(elements)
     checks = [e for e in elements if e.name == THREADS_SWITCH_CHECK]
     active = [name for name, row in rows.items()
-              if any(row.top <= c.y <= row.top + row.height for c in checks)]
+              if row.value == "1" or any(row.top <= c.y <= row.top + row.height for c in checks)]
     if len(active) != 1:
         raise ReceiptError("Threads' account switcher does not mark exactly one active account")
     return active[0]

@@ -22,10 +22,12 @@ from .core import Store, digest, next_slot, threads_post_refusal, utc_now
 from .slot_posts import SlotPost, plan_slot_posts, receipts_due
 from .analyze import OLLAMA, TEXT_MODEL, VISION_MODEL, analyze
 from .accounts import load_targets
+from . import direct
+from .direct import status as direct_status
 from .watch import WatchFolder, complete_video, eligible
 from .runtime_identity import source_fingerprint
 from .phone_space import ensure_room, free_bytes
-from . import localsend, phone_files, phone_library, taught_taps, usb_copy
+from . import localsend, phone_changes, phone_files, phone_library, phone_owner, repair, retry_queue, taught_taps, usb_copy
 from . import cloud_sync, edits_cleanup, link_supervisor, phone_link, phone_lock, receipt_sweep, release_run, setup_check, timezones
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -61,6 +63,7 @@ MODEL_RECOVERY_INTERVAL = 30
 MODEL_RETRY_DELAY_SECONDS = 120
 MODEL_RETRY_LIMIT = 3
 SLOT_POST_INTERVAL = 20
+OWNER_WATCH = phone_owner.IdleWatch()
 # How long one phone step waits for the link supervisor to report ready before it stops.
 LINK_WAIT_SECONDS = 180.0
 PLATFORM_NAMES = {"youtube": "YouTube", "tiktok": "TikTok"}
@@ -187,6 +190,8 @@ def setup_status(*, complete: bool = False) -> dict:
     result = setup_check.checklist(replace(probes, wda_signature=lambda: remember_signature(read_signature())))
     if complete and not result["ready"]:
         raise ValueError("Finish the remaining setup steps first")
+    if not TEST_MODE:
+        result["items"] += direct_status.setup_items(STATE)
     with Store(STATE / "video-drop.sqlite") as store:
         result["completedAt"] = store.complete_setup() if complete else store.setup_completed_at()
     return result
@@ -268,7 +273,7 @@ def youtube_quality_gate(checks: dict) -> str:
         raise ValueError(f"YouTube quality check could not run; nothing was uploaded. {result.get('error', '')}".strip())
     status = result["youtube"].get("uploadQuality", {}).get("status", "unverified")
     if status == "limited":
-        raise ValueError("YouTube is set to upload at reduced quality; nothing was uploaded. "
+        raise repair.NeedsOwner("YouTube is set to upload at reduced quality; nothing was uploaded. "
                          "In YouTube Settings set Upload quality to Full quality, then try again.")
     return status
 
@@ -319,7 +324,8 @@ def post_now_blockers(release: dict, platform: str) -> list[str]:
     """Approved destinations that Post now must finish first, in the owner's order."""
     return [d["platform"] for d in release["destinations"]
             if d["platform"] in POST_NOW_ORDER[:POST_NOW_ORDER.index(platform)]
-            and d["revision_hash"] and d["status"] == "pending"]
+            and d["revision_hash"] and d["status"] == "pending"
+            and d["platform"] not in release.get("directPlatforms", ())]
 
 
 def checked_apps(platform: str) -> str:
@@ -346,6 +352,11 @@ def wait_for_link(on_wait=None, timeout: float = LINK_WAIT_SECONDS) -> dict:
 def link_refusal(status: dict, what: str) -> str:
     message = (status.get("message") or "no answer from the phone").rstrip(".")
     return f"The phone link is not ready ({message}). {what}"
+
+
+def link_lost(status: dict, what: str) -> repair.LinkLost:
+    """The stop for a link that is not ready, with what only a person can do about it, when known."""
+    return repair.LinkLost(link_refusal(status, what), needs=status.get("message", "") if status.get("needs") else "")
 
 
 def destination_status(release_id: int, platform: str) -> str:
@@ -378,20 +389,18 @@ def check_inputs(store: Store, release_id: int, platform: str, mode: str) -> Non
 # A platform whose flow stops on the phone link before its final tap is started again, this many
 # times in all. A weak USB port can drop the phone several times in one upload; the link comes
 # back by itself each time (the supervisor, and the port power-cycle), so the run carries on.
-FLOW_ATTEMPTS = 6
-LINK_ERROR_WORDS = ("webdriveragent", "screenshot", "phone link", "did not answer", "cannot reach", "usbmux",
-                    "tunnel", "connection", "timed out", "timeout", "lockdown", "go-ios", "device not found",
-                    "no ios devices", "testmanagerd", "link supervisor")
+# Each flow already waits out several drops by itself; this is for a link that stayed away longer.
+FLOW_ATTEMPTS = 3
 
 
 def link_failure(exc: Exception, link_state: str) -> bool:
     """True when a flow's stop came from the phone link, not from the app's screens or the inputs.
 
-    Either the supervisor says the link is not ready right after the stop, or the error names
-    the driver, the screenshot service or the connection.
+    Either the error comes from the driver, the screenshot service or the connection, or the
+    supervisor says the link is not ready right after the stop.
     """
-    text = str(exc).casefold()
-    return link_state != "ready" or any(word in text for word in LINK_ERROR_WORDS)
+    kind = repair.cause(exc)
+    return kind == "link" or kind == "screen" and link_state != "ready"
 
 
 def run_flow(release_id: int, platform: str, mode: str, *, slot: SlotPost | None = None) -> dict:
@@ -416,7 +425,7 @@ def run_flow(release_id: int, platform: str, mode: str, *, slot: SlotPost | None
     return run(str(release_id), db, commit=True)
 
 
-def queue_phone_post(release_id: int, platform: str, *, slot: SlotPost | None = None) -> dict:
+def queue_phone_post(release_id: int, platform: str, *, slot: SlotPost | None = None, again: bool = False) -> dict:
     """Run one native phone action in this process so a server exit cannot leave a child posting.
 
     ``slot`` is set only by the slot scheduler. The slot is claimed here, under the
@@ -435,6 +444,8 @@ def queue_phone_post(release_id: int, platform: str, *, slot: SlotPost | None = 
                 raise ValueError(refusal)
     if TEST_MODE:
         raise ValueError("Posting is disabled in this test session")
+    if (uploads := direct.start(STATE, release_id, "post_now", only=platform)) is not None:
+        return uploads
     if platform not in {"youtube", "instagram", "tiktok", "threads"}:
         raise ValueError("This native phone posting path is not connected")
     # The worker reads the same clock after this call returns, so capture it now.
@@ -490,6 +501,8 @@ def queue_phone_post(release_id: int, platform: str, *, slot: SlotPost | None = 
                   "message": (f"Posting {platform_name(platform)} at its slot" if slot else
                               f"Preparing the confirmed video in {platform_name(platform)}")}
         started = dict(result)
+        if slot is None:
+            retry_queue.begin(STATE, release, "post_now", [platform], clock(), single=True, again=again)
         write_phone_action(result)
         PHONE_ACTION_RUNNING = True
 
@@ -497,6 +510,7 @@ def queue_phone_post(release_id: int, platform: str, *, slot: SlotPost | None = 
         global PHONE_ACTION_RUNNING
         result = {"status": "failed", "platform": platform, "releaseId": release_id,
                   "message": "Phone action stopped before a result was recorded"}
+        reached = False
         try:
             if slot is not None and clock() >= slot.deadline:
                 raise ValueError("The slot's posting window closed before the phone was free; nothing was posted")
@@ -505,9 +519,11 @@ def queue_phone_post(release_id: int, platform: str, *, slot: SlotPost | None = 
                                                    "message": f"Waiting for the phone link: {status.get('message', '')}"}),
                 timeout=min(LINK_WAIT_SECONDS, (slot.deadline - clock()).total_seconds()) if slot else LINK_WAIT_SECONDS)
             if link.get("state") != "ready":
-                raise ValueError(link_refusal(link, "Nothing was posted."))
+                raise link_lost(link, "Nothing was posted.")
             write_phone_action({**started, "link": link_brief(link)})
+            reached = True
             outcome = run_flow(release_id, platform, "post_now", slot=slot)
+            retry_queue.settled(STATE, release_id, platform)
             result = {"status": "needs_check", "platform": platform, "releaseId": release_id,
                       "message": outcome["message"]}
         except Exception as exc:
@@ -520,6 +536,13 @@ def queue_phone_post(release_id: int, platform: str, *, slot: SlotPost | None = 
             result = {"status": "needs_check" if uncertain else "failed", "platform": platform,
                       "releaseId": release_id,
                       "message": f"Check {checked_apps(platform)} for a matching post before any retry" if uncertain else str(exc)[:240]}
+            if uncertain:
+                retry_queue.settled(STATE, release_id, platform)
+            elif slot is None and (entry := retry_queue.stopped(STATE, release_id, platform, exc, utc_now(),
+                                                                started=reached)):
+                result["message"] = plain_error(platform, "post_now", exc)
+                if entry["waits"] != "owner":
+                    result.update(status="waiting", message=f"{platform_name(platform)}: {retry_note(entry)}")
         finally:
             write_phone_action(result)
             with PHONE_ACTION_LOCK:
@@ -531,7 +554,7 @@ def queue_phone_post(release_id: int, platform: str, *, slot: SlotPost | None = 
 
 def plain_error(platform: str, mode: str, exc: Exception) -> str:
     """One plain sentence for a step that stopped before its final tap."""
-    text = (str(exc).strip() or type(exc).__name__)[:240]
+    text = repair.plain(exc)
     name = platform_name(platform)
     if not text.startswith(name):
         text = f"{name} stopped: {text}"
@@ -540,20 +563,28 @@ def plain_error(platform: str, mode: str, exc: Exception) -> str:
     return text
 
 
-def queue_release_run(release_id: int, mode: str) -> dict:
+def retry_note(entry: dict) -> str:
+    with Store(STATE / "video-drop.sqlite", load_targets(STATE)) as store:
+        return retry_queue.note(entry, store.time_zone())
+
+
+def queue_release_run(release_id: int, mode: str, *, only: list[str] | None = None) -> dict:
     """Start the release's whole Post now or Schedule run on the single phone worker.
 
     Post now: YouTube, Instagram (its one upload carries the Facebook/Threads crossposts
     Settings leave on), TikTok, then a separate Threads post only when Settings ask for it.
     Schedule: YouTube's and Instagram's native schedulers now (Facebook rides Instagram);
     TikTok is left to the slot scheduler and Threads stays pending (not built). Every input
-    is checked before the phone is touched. The run stops at the first error, and a platform
-    already attempted (unconfirmed, posted or scheduled) is never run again.
+    is checked before the phone is touched. A platform that stops before its final tap does not
+    hold up the others: it is tried again later (retry_queue), and one already attempted
+    (unconfirmed, posted or scheduled) is never run again. ``only``: a later try of these.
     """
     global PHONE_ACTION_RUNNING
     if TEST_MODE:
         raise ValueError("Posting is disabled in this test session" if mode == "post_now"
                          else "Scheduling is disabled in this test session")
+    if (uploads := direct.start(STATE, release_id, mode)) is not None:
+        return uploads
     with PHONE_ACTION_LOCK:
         if PHONE_ACTION_RUNNING:
             raise PhoneBusy("A phone action is already running; wait for it to finish")
@@ -569,7 +600,7 @@ def queue_release_run(release_id: int, mode: str) -> dict:
             if refusal := release_run.mode_refusal(release, mode):
                 raise ValueError(refusal)
             rows = release_run.plan(release, mode)
-            platforms = release_run.runnable(rows)
+            platforms = [p for p in release_run.runnable(rows) if only is None or p in only]
             if platforms:
                 # The phone gets the video over USB or from the cloud: refuse on the PC, not on the phone.
                 if sync_refusal := source_refusal(release):
@@ -577,8 +608,9 @@ def queue_release_run(release_id: int, mode: str) -> dict:
                 ensure_phone_room(release)
                 for platform in platforms:
                     check_inputs(store, release_id, platform, mode)
+                direct.enqueue(store, release, release["directPlatforms"])
         steps = [{"platform": row["platform"], "state": row["state"], "message": row["note"],
-                  **({"via": row["via"]} if "via" in row else {})} for row in rows]
+                  **({"via": row["via"]} if "via" in row else {})} for row in rows if not row.get("direct")]
         if not steps:
             raise ValueError("Confirm at least one app's details first. Nothing was posted.")
         result = {"status": "running", "kind": "run", "mode": mode, "releaseId": release_id,
@@ -586,6 +618,7 @@ def queue_release_run(release_id: int, mode: str) -> dict:
                   "message": "Waiting for the phone link"}
         if not platforms:
             return {**result, "status": "done", "platform": None, "message": release_run.summary(mode, steps)}
+        retry_queue.begin(STATE, release, mode, platforms, utc_now(), again=only is not None)
         write_phone_action(result)
         PHONE_ACTION_RUNNING = True
     PHONE_POOL.submit(run_release_steps, release_id, mode, platforms, steps)
@@ -619,6 +652,18 @@ def run_release_steps(release_id: int, mode: str, platforms: list[str], steps: l
                 follower.update(state="stopped", message="Not sent: Instagram stopped before its final tap.")
         return status
 
+    def later(platform: str, exc: Exception, *, started: bool) -> bool:
+        """Settle a stop before the final tap: a later try (True) or one line for the owner."""
+        entry = retry_queue.stopped(STATE, release_id, platform, exc, utc_now(), started=started)
+        waits = entry is not None and entry["waits"] != "owner"
+        by_platform[platform].update(state="queued" if waits else "needs_you",
+                                     message=retry_note(entry) if waits else plain_error(platform, mode, exc))
+        for follower in (s for s in steps if waits and s.get("via") == platform):
+            follower.update(state="with_instagram", message="Goes out with Instagram's next try.")
+        return waits
+
+    outcomes = {}  # platform -> "uncertain", "failed" or "waiting", for those that did not finish
+
     from . import phone_focus
     session = phone_focus.prepared_session()
     session.__enter__()
@@ -633,6 +678,7 @@ def run_release_steps(release_id: int, mode: str, platforms: list[str], steps: l
                 raise ValueError("The delivery choice changed during the run; nothing more was sent")
             if status != "pending":
                 # Never replay a platform whose final tap is recorded, even an uncertain one.
+                retry_queue.settled(STATE, release_id, platform)
                 settle(platform, f"Already attempted ({status}); not run again. Check {name} before any retry.")
                 save()
                 continue
@@ -641,9 +687,11 @@ def run_release_steps(release_id: int, mode: str, platforms: list[str], steps: l
             link = wait_for_link(lambda link_status: save(
                 link=link_brief(link_status),
                 message=f"Waiting for the phone link before {name}: {link_status.get('message', '')}"))
+            reached = False
             try:
                 if link.get("state") != "ready":
-                    raise ValueError(link_refusal(link, f"Nothing was sent to {name}."))
+                    raise link_lost(link, f"Nothing was sent to {name}.")
+                reached = True
                 step["message"] = f"Scheduling in {name}" if mode == "schedule" else f"Posting in {name}"
                 save(link=link_brief(link), message=step["message"])
                 for attempt in range(1, FLOW_ATTEMPTS + 1):
@@ -664,36 +712,54 @@ def run_release_steps(release_id: int, mode: str, platforms: list[str], steps: l
                             message=f"Reconnecting the phone before {name} (try {attempt + 1} of {FLOW_ATTEMPTS}): "
                                     f"{link_status.get('message', '')}"))
                         if link.get("state") != "ready":
-                            raise ValueError(link_refusal(link, f"Nothing was sent to {name}.")) from exc
+                            raise link_lost(link, f"Nothing was sent to {name}.") from exc
                         step["message"] = f"Posting in {name} (try {attempt + 1})"
                         save(link=link_brief(link), message=step["message"])
                 if settle(platform, str(outcome.get("message", ""))) == "pending":
                     raise ValueError(f"{name} finished without its final tap")
+                retry_queue.settled(STATE, release_id, platform)
             except Exception as exc:
-                uncertain = settle(platform) == "unconfirmed"
-                if uncertain:
+                if settle(platform) != "pending":
+                    retry_queue.settled(STATE, release_id, platform)
+                    outcomes[platform] = "uncertain"
                     carried = [s["platform"] for s in steps if s.get("via") == platform and s["state"] != "stopped"]
                     apps = release_run.checked_apps(platform, {"instagramCrossposts": carried})
                     step["message"] = f"The final tap may have gone through; check {apps} before any retry."
                 else:
-                    step.update(state="needs_you", message=plain_error(platform, mode, exc))
-                for later in platforms[index + 1:]:
-                    by_platform[later].update(state="stopped", message=f"Not started: {name} stopped first.")
-                save(status="needs_check" if uncertain else "failed", message=step["message"])
-                return state
-        save(status="done", platform=None, message=release_run.summary(mode, steps))
+                    outcomes[platform] = "waiting" if later(platform, exc, started=reached) else "failed"
+                save(message=step["message"])
+                # Without the phone the platforms after this one would only stop the same way.
+                link = wait_for_link(None, 0.0)
+                if repair.cause(exc) == "in use" or link.get("state") != "ready":
+                    lost = exc if repair.cause(exc) == "in use" else link_lost(link, "")
+                    for other in platforms[index + 1:]:
+                        if destination_status(release_id, other) == "pending":
+                            outcomes[other] = "waiting" if later(other, lost, started=False) else "failed"
+                    break
+        found = set(outcomes.values())
+        status = ("needs_check" if "uncertain" in found else "failed" if "failed" in found else
+                  "waiting" if "waiting" in found else "done")
+        told = [by_platform[p]["message"] for p, kind in outcomes.items() if kind in ("uncertain", "failed")]
+        if told:
+            told += [f"{platform_name(p)}: {by_platform[p]['message']}" for p, kind in outcomes.items() if kind == "waiting"]
+        save(status=status, platform=None, message=" ".join(told) or release_run.summary(mode, steps))
         return state
     except Exception as exc:  # a store or state failure between steps: report it, never retry
         for step in steps:
             if step["state"] in {"queued", "running"}:
                 step.update(state="stopped", message="Not started: the run stopped first.")
+        for platform in platforms:
+            retry_queue.settled(STATE, release_id, platform)
         save(status="failed", message=f"The run stopped: {str(exc)[:200]}")
         return state
     finally:
         # One restore for the whole run (Low Power Mode, Auto-Lock, Do Not Disturb, rotation).
         session.__exit__(None, None, None)
+        extras = [f"{line}." for line in dict.fromkeys(phone_focus.skipped)]
         if phone_focus.restore_problem:
-            save(message=f"{state.get('message') or ''} {phone_focus.restore_problem}".strip())
+            extras.append(phone_focus.restore_problem)
+        if extras:
+            save(message=" ".join([state.get("message") or "", *extras]).strip())
         with PHONE_ACTION_LOCK:
             PHONE_ACTION_RUNNING = False
 
@@ -701,6 +767,8 @@ def run_release_steps(release_id: int, mode: str, platforms: list[str], steps: l
 def interrupted_run(result: dict, release: dict) -> dict:
     """A run the server lost mid-way (restart or crash): report what the database knows."""
     status = {d["platform"]: d["status"] for d in release["destinations"]}
+    waiting = {e["platform"] for e in retry_queue.entries(STATE)
+               if e["releaseId"] == release["id"] and e["waits"] != "owner"}
     steps, uncertain = [], False
     for step in result["steps"]:
         step = dict(step)
@@ -709,11 +777,14 @@ def interrupted_run(result: dict, release: dict) -> dict:
                 uncertain = True
                 step.update(state="unconfirmed", message=f"The final tap may have gone through; check "
                                                          f"{checked_apps(step['platform'])} before any retry.")
+            elif step["platform"] in waiting:
+                step.update(state="queued", message="Stopped before its final tap when the app closed; goes on by itself.")
             else:
                 step.update(state="stopped", message="Stopped before its final tap when the app closed.")
         steps.append(step)
     return {**result, "steps": steps, "status": "needs_check" if uncertain else "interrupted",
             "message": ("Check the apps marked unconfirmed before any retry" if uncertain else
+                        "The run was cut off before a final tap and goes on by itself" if waiting else
                         "The run stopped before a final tap; press the button again to continue")}
 
 
@@ -764,7 +835,8 @@ def receipt_sweep_tick(now: datetime | None = None) -> list[tuple[int, str]]:
     # script's upload or export, hand-run or not: an upload that is still running cannot show a
     # receipt, and a read on top of it would spend the attempt for nothing.
     if (not checks or phone_lock.holder(STATE) is not None or link_supervisor.read_busy(STATE) is not None
-            or phone_files.ACCESS.locked() or link_supervisor.read_status(STATE).get("state") != "ready"):
+            or phone_files.ACCESS.locked() or link_supervisor.read_status(STATE).get("state") != "ready"
+            or not phone_free_for_background()):
         return []
     with PHONE_ACTION_LOCK:
         if PHONE_ACTION_RUNNING:
@@ -796,6 +868,106 @@ def run_receipt_checks(checks: list[tuple[int, str, str]], now: datetime) -> lis
         (STATE / "receipt-sweep.json").write_text(json.dumps({"at": now.isoformat(), "results": results},
                                                              ensure_ascii=False), encoding="utf-8")
         return results
+    finally:
+        with PHONE_ACTION_LOCK:
+            PHONE_ACTION_RUNNING = False
+
+
+def phone_free_for_background() -> bool:
+    """May work nobody is waiting for use the phone now? Never during another job, without a ready
+    link, or while the owner has the phone (screen on and changing in the last minutes)."""
+    if (phone_lock.holder(STATE) is not None or link_supervisor.read_busy(STATE) is not None
+            or phone_files.ACCESS.locked() or PHONE_ACTION_RUNNING or PHONE_RUNNING
+            or link_supervisor.read_status(STATE).get("state") != "ready"):
+        return False
+    try:
+        return OWNER_WATCH.free()
+    except (RuntimeError, OSError):
+        return False
+
+
+def retry_tick(now: datetime | None = None) -> list[str]:
+    """Go on with posts that stopped before their final tap (retry_queue). Returns what started."""
+    if TEST_MODE:
+        return []
+    now = now or utc_now()
+    with Store(STATE / "video-drop.sqlite", load_targets(STATE)) as store:
+        for entry in retry_queue.entries(STATE):
+            release_id, platform = entry["releaseId"], entry["platform"]
+            try:
+                release = store.release(release_id)
+            except ValueError:
+                retry_queue.settled(STATE, release_id, platform)
+                continue
+            destination = next(d for d in release["destinations"] if d["platform"] == platform)
+            if (destination["status"] != "pending" or release["status"] in {"discarded", "archived"}
+                    or not entry["single"] and release["delivery_mode"] != entry["mode"]):
+                retry_queue.settled(STATE, release_id, platform)
+            elif entry["waits"] != "owner" and destination["revision_hash"] != entry["revision"]:
+                retry_queue.stopped(STATE, release_id, platform, repair.NeedsOwner(
+                    "the text changed after the button was pressed; press it again to post the new text"), now)
+            elif retry_queue.expired(entry, now):
+                retry_queue.stopped(STATE, release_id, platform, repair.NeedsOwner(
+                    f"it could not be posted in {retry_queue.GIVE_UP.seconds // 3600} hours"
+                    f"{': ' + entry['why'] if entry['why'] else ''}; press the button again when you want it out"), now)
+    due = retry_queue.due(STATE, now)
+    if not due or not phone_free_for_background():
+        return []
+    first = due[0]
+    group = [first] if first["single"] else [
+        e for e in due if (e["releaseId"], e["mode"], e["single"]) == (first["releaseId"], first["mode"], False)]
+    platforms = [e["platform"] for e in group]
+    try:
+        if first["single"]:
+            queue_phone_post(first["releaseId"], first["platform"], again=True)
+        else:
+            queue_release_run(first["releaseId"], first["mode"], only=platforms)
+    except PhoneBusy:
+        return []
+    except (ValueError, RuntimeError, OSError) as exc:
+        # An input check refused it, which only the owner can fix, unless the link went away just now.
+        link = link_supervisor.read_status(STATE)
+        why = repair.NeedsOwner(repair.plain(exc)) if link.get("state") == "ready" else link_lost(link, "")
+        for platform in platforms:
+            retry_queue.stopped(STATE, first["releaseId"], platform, why, now, started=False)
+        return []
+    return platforms
+
+
+RESTORE_TRIES = 5
+_restore_tries = 0
+
+
+def restore_tick() -> bool:
+    """Put back iPhone settings an earlier run changed and could not restore. True when started."""
+    global PHONE_ACTION_RUNNING, _restore_tries
+    if TEST_MODE or not phone_changes.waiting(STATE):
+        _restore_tries = 0
+        return False
+    if _restore_tries >= RESTORE_TRIES or not phone_free_for_background():
+        return False
+    with PHONE_ACTION_LOCK:
+        if PHONE_ACTION_RUNNING:
+            return False
+        PHONE_ACTION_RUNNING = True
+    _restore_tries += 1
+    PHONE_POOL.submit(run_restore)
+    return True
+
+
+def run_restore() -> None:
+    """The phone worker's half of restore_tick. Callers hold PHONE_ACTION_RUNNING."""
+    global PHONE_ACTION_RUNNING
+    from scripts import phone_youtube as share
+    from . import phone_focus
+
+    try:
+        with phone_lock.hold(STATE, "putting the iPhone's settings back"):
+            share.connect_sidetap()
+            share.wake(share.phone, "the iPhone's settings")
+            phone_focus.restore_left(share.phone, STATE)
+    except Exception as exc:  # still recorded; the next tick tries again
+        print(f"iPhone settings: {repair.plain(exc)}", file=sys.stderr, flush=True)
     finally:
         with PHONE_ACTION_LOCK:
             PHONE_ACTION_RUNNING = False
@@ -854,7 +1026,8 @@ def cleanup_tick() -> list[int]:
         return []
     due = cleanup_due()
     if (not due or phone_lock.holder(STATE) is not None or link_supervisor.read_busy(STATE) is not None
-            or phone_files.ACCESS.locked() or link_supervisor.read_status(STATE).get("state") != "ready"):
+            or phone_files.ACCESS.locked() or link_supervisor.read_status(STATE).get("state") != "ready"
+            or not phone_free_for_background()):
         return []
     with PHONE_ACTION_LOCK:
         if PHONE_ACTION_RUNNING:
@@ -899,6 +1072,10 @@ def slot_post_loop(stop: threading.Event) -> None:
         except Exception as exc:  # keep the scheduler alive; the next tick reads fresh state
             print(f"Slot scheduler: {exc}", file=sys.stderr, flush=True)
         try:
+            retry_tick()
+        except Exception as exc:
+            print(f"Later tries: {exc}", file=sys.stderr, flush=True)
+        try:
             receipt_sweep_tick()
         except Exception as exc:
             print(f"Receipt reads: {exc}", file=sys.stderr, flush=True)
@@ -907,10 +1084,18 @@ def slot_post_loop(stop: threading.Event) -> None:
         except Exception as exc:
             print(f"Edits cleanup: {exc}", file=sys.stderr, flush=True)
         try:
+            restore_tick()
+        except Exception as exc:
+            print(f"iPhone settings: {exc}", file=sys.stderr, flush=True)
+        try:
             usb_cleanup_tick()
         except Exception as exc:
             print(f"USB copy cleanup: {exc}", file=sys.stderr, flush=True)
         stop.wait(SLOT_POST_INTERVAL)
+
+
+PROOF = {"receipt_manual": "You confirmed it yourself.", "native_post_observed": "Seen on the account.",
+         "native_schedule_observed": "Seen in the app's scheduled posts."}
 
 
 def with_slot_posts(store: Store, releases: list[dict]) -> list[dict]:
@@ -919,6 +1104,7 @@ def with_slot_posts(store: Store, releases: list[dict]) -> list[dict]:
     labels = {"arm": "waiting", "armed": "waiting", "post": "due"}
     now = utc_now()
     plans = plan_slot_posts(store, now)
+    waiting = retry_queue.entries(STATE)
     try:
         action = phone_action_status()
     except (ValueError, OSError, KeyError, StopIteration):
@@ -928,6 +1114,12 @@ def with_slot_posts(store: Store, releases: list[dict]) -> list[dict]:
                                                 "until": plan.deadline.isoformat(), "reason": plan.reason}
                                 for plan in plans if plan.release_id == release["id"]}
         release["receiptDue"] = receipts_due(release, plans, now)
+        release["retries"] = {e["platform"]: {"state": "needs_you" if e["waits"] == "owner" else "queued",
+                                              "note": retry_queue.note(e, store.time_zone())}
+                              for e in waiting if e["releaseId"] == release["id"]}
+        release["proof"] = {row[0]: PROOF[row[1]] for row in store.db.execute(
+            f"SELECT platform, kind FROM event WHERE release_id=? AND kind IN ({','.join('?' * len(PROOF))}) ORDER BY id",
+            (release["id"], *PROOF))}
         release["progress"] = release_run.progress(release, action)
     return releases
 
@@ -1588,7 +1780,7 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError, RuntimeError, OSError, json.JSONDecodeError) as exc:
                 self._json(400, {"error": str(exc)})
             return
-        match = re.fullmatch(r"/api/releases/(\d+)/(text|shared-title|shared-copy|authorize|delivery-mode|unconfirmed|receipt|manual-receipt|discard|archive|analyze)", path)
+        match = re.fullmatch(r"/api/releases/(\d+)/(text|shared-title|shared-copy|authorize|delivery-mode|unconfirmed|receipt|manual-receipt|discard|archive|cancel-waiting|analyze)", path)
         try:
             data = self._body()
             with self._store() as store:
@@ -1616,6 +1808,14 @@ class Handler(BaseHTTPRequestHandler):
                         if running.get("status") == "running" and running.get("releaseId") == release_id:
                             raise ValueError("Wait for the phone to finish this video before removing it")
                         result = store.archive(release_id)
+                    elif action == "cancel-waiting":
+                        running = phone_action_status()
+                        if running.get("status") == "running" and running.get("releaseId") == release_id:
+                            raise ValueError("The phone is posting this video right now; wait until it stops")
+                        result = store.release(release_id)
+                        for entry in retry_queue.entries(STATE):
+                            if entry["releaseId"] == release_id:
+                                retry_queue.settled(STATE, release_id, entry["platform"])
                     elif action == "analyze":
                         if store.release(release_id)["status"] != "draft":
                             raise ValueError("Only a draft can be analyzed")
@@ -1668,6 +1868,7 @@ def main() -> None:
                                    name="video-drop-slot-posts", daemon=True)
     slot_thread.start()
     if not TEST_MODE:
+        threading.Thread(target=direct.loop, args=(STATE, slot_stop), name="video-drop-direct", daemon=True).start()
         try:
             # One detached process owns the phone link for every script and every server restart.
             started = link_supervisor.ensure_running(STATE)

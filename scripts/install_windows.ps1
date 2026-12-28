@@ -57,7 +57,7 @@
 .PARAMETER InstallUsbHelper
   Install the USB recovery helper and exit (idempotent). Windows asks for administrator
   rights once (UAC); the helper is an on-demand scheduled task running as SYSTEM that can
-  only restart Apple Mobile Device Service and reset the iPhone's USB port, so the app can
+  only restart Apple Mobile Device Service and reconnect the iPhone's USB port, so the app can
   recover a stalled USB link without a replug. See docs\usb-recovery-helper.md.
 .PARAMETER UninstallUsbHelper
   Remove the USB recovery helper (its task and folder) and exit. Asks for administrator rights.

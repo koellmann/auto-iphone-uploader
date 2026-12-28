@@ -188,40 +188,37 @@ class RunRouteTests(unittest.TestCase):
         self.assertEqual(statuses(self.state, release_id)["tiktok"], "unconfirmed")
         self.assertEqual(statuses(self.state, release_id)["threads"], "pending")
 
-    def test_schedule_stops_at_the_first_error_with_a_plain_message(self):
+    def test_a_schedule_error_is_tried_later_and_the_others_still_go_out(self):
         release_id = make_release(self.state)
         failing = {"youtube_schedule": (False, PhoneUploadError("YouTube channel changed before Upload Short"))}
         with FakePhone(failing) as phone:
             self.start(release_id, "schedule")
             action = self.finished()
-        self.assertEqual(phone.order(), ["youtube_schedule"])
-        self.assertEqual(action["status"], "failed")
-        self.assertEqual(action["message"],
-                         "YouTube channel changed before Upload Short. Nothing was scheduled.")
+        self.assertEqual(phone.order(), ["youtube_schedule", "instagram"])
+        self.assertEqual(action["status"], "waiting")
+        self.assertRegex(action["message"],
+                         r"YouTube: Will try again at \d+:\d\d [AP]M: YouTube channel changed before Upload Short\.")
         steps = {step["platform"]: step for step in action["steps"]}
-        self.assertEqual(steps["youtube"]["state"], "needs_you")
-        self.assertEqual(steps["instagram"]["state"], "stopped")
-        self.assertIn("YouTube stopped first", steps["instagram"]["message"])
-        self.assertEqual(set(statuses(self.state, release_id).values()), {"pending"})
+        self.assertEqual(steps["youtube"]["state"], "queued")
+        self.assertEqual(steps["instagram"]["state"], "unconfirmed")
+        self.assertEqual(statuses(self.state, release_id)["youtube"], "pending")
         rows = self.progress(release_id)
         self.assertEqual((rows["youtube"]["state"], rows["instagram"]["state"], rows["facebook"]["state"]),
-                         ("needs_you", "stopped", "with_instagram"))
+                         ("queued", "unconfirmed", "unconfirmed"))
+        self.assertIn("Will try again at", rows["youtube"]["note"])
 
-    def test_an_uncertain_final_tap_stops_the_run_and_is_never_replayed(self):
+    def test_an_uncertain_final_tap_is_never_replayed(self):
         release_id = make_release(self.state)
         dropped = {"youtube_schedule": (True, RuntimeError("WDA timed out after Upload Short"))}
         with FakePhone(dropped) as phone:
             self.start(release_id, "schedule")
             action = self.finished()
-            self.assertEqual(phone.order(), ["youtube_schedule"])
+            self.assertEqual(phone.order(), ["youtube_schedule", "instagram"])
             self.assertEqual(action["status"], "needs_check")
             self.assertIn("check YouTube before any retry", action["message"])
             self.assertEqual(statuses(self.state, release_id)["youtube"], "unconfirmed")
-            # Pressing Schedule again continues with Instagram; YouTube's uncertain tap is not replayed.
-            phone.fail = {}
-            code, again = self.start(release_id, "schedule")
-            self.assertEqual(code, 202, again)
-            self.finished()
+            self.assertEqual(server.retry_queue.entries(self.state), [])
+            self.assertEqual(server.retry_tick(server.utc_now() + timedelta(hours=1)), [])
         self.assertEqual(phone.order(), ["youtube_schedule", "instagram"])
         self.assertEqual(self.progress(release_id)["youtube"]["state"], "unconfirmed")
 
@@ -339,19 +336,28 @@ class RunRouteTests(unittest.TestCase):
         self.assertIn("Facebook crosspost is off", rows["facebook"]["note"])
         self.assertEqual(statuses(self.state, release_id)["threads"], "unconfirmed")
 
-    def test_post_now_stops_after_an_instagram_error_and_never_reaches_tiktok(self):
+    def test_post_now_goes_on_to_tiktok_and_tries_instagram_later(self):
         release_id = make_release(self.state, mode="post_now")
         failing = {"instagram": (False, PhoneUploadError("Instagram has @other; expected @creator. Nothing was posted"))}
         with FakePhone(failing) as phone:
             self.start(release_id, "post_now")
             action = self.finished()
-        self.assertEqual(phone.order(), ["youtube_post", "instagram"])
-        self.assertEqual(action["status"], "failed")
-        self.assertEqual(action["message"], "Instagram has @other; expected @creator. Nothing was posted")
-        steps = {step["platform"]: step for step in action["steps"]}
-        self.assertEqual((steps["facebook"]["state"], steps["threads"]["state"], steps["tiktok"]["state"]),
-                         ("stopped", "stopped", "stopped"))
-        self.assertEqual(statuses(self.state, release_id)["tiktok"], "pending")
+            self.assertEqual(phone.order(), ["youtube_post", "instagram", "tiktok"])
+            self.assertEqual(action["status"], "waiting")
+            self.assertIn("Instagram has @other; expected @creator", action["message"])
+            steps = {step["platform"]: step for step in action["steps"]}
+            self.assertEqual((steps["instagram"]["state"], steps["facebook"]["state"], steps["threads"]["state"]),
+                             ("queued", "with_instagram", "with_instagram"))
+            self.assertEqual(statuses(self.state, release_id)["tiktok"], "unconfirmed")
+            # The later try runs Instagram alone; the two platforms that had their final tap stay untouched.
+            phone.fail = {}
+            with patch.object(server.link_supervisor, "read_status", return_value={"state": "ready"}):
+                self.assertEqual(server.retry_tick(server.utc_now()), [])
+                self.assertEqual(server.retry_tick(server.utc_now() + timedelta(hours=1)), ["instagram"])
+            self.finished()
+        self.assertEqual(phone.order(), ["youtube_post", "instagram", "tiktok", "instagram"])
+        self.assertEqual(statuses(self.state, release_id)["instagram"], "unconfirmed")
+        self.assertEqual(server.retry_queue.entries(self.state), [])
 
     def test_post_now_route_refuses_a_scheduled_video(self):
         release_id = make_release(self.state)
@@ -409,8 +415,9 @@ class RunRouteTests(unittest.TestCase):
             self.start(release_id, "post_now")
             action = self.finished()
         self.assertEqual(phone.calls, [])
-        self.assertEqual(action["status"], "failed")
-        self.assertIn("The phone link is not ready (Unplug and replug the phone)", action["message"])
+        self.assertEqual(action["status"], "waiting")
+        self.assertIn("Goes on by itself when the iPhone is connected again", action["message"])
+        self.assertEqual({entry["tries"] for entry in server.retry_queue.entries(self.state)}, {0})
         self.assertEqual(set(statuses(self.state, release_id).values()), {"pending"})
 
     @patch("video_drop.core.APP_POSTED_DESTINATIONS", frozenset({"tiktok"}))  # the dormant slot engine
@@ -495,18 +502,18 @@ class LinkRetryTests(RunRouteTests):
         with FakePhone({"youtube_post": (True, WDAError("WebDriverAgent did not answer within 45s"))}) as phone:
             self.start(release_id, "post_now")
             action = self.finished()
-        self.assertEqual(phone.order(), ["youtube_post"])
+        self.assertEqual(phone.order(), ["youtube_post", "instagram", "tiktok"])
         self.assertEqual(action["status"], "needs_check")
 
-    def test_the_link_staying_down_stops_after_the_last_attempt(self):
+    def test_a_link_that_keeps_dropping_is_left_for_later(self):
         from video_drop.phone.wda_client import WDAError
         release_id = make_release(self.state, mode="post_now")
         drops = {"youtube_post": [WDAError("Cannot reach WebDriverAgent") for _ in range(server.FLOW_ATTEMPTS)]}
         with FlakyPhone(drops) as phone:
             self.start(release_id, "post_now")
             action = self.finished()
-        self.assertEqual(phone.order(), ["youtube_post"] * server.FLOW_ATTEMPTS)
-        self.assertEqual(action["status"], "failed")
+        self.assertEqual(phone.order(), ["youtube_post"] * server.FLOW_ATTEMPTS + ["instagram", "tiktok"])
+        self.assertEqual(action["status"], "waiting")
         self.assertEqual(statuses(self.state, release_id)["youtube"], "pending")
 
 

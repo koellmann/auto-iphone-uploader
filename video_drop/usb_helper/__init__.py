@@ -1,8 +1,9 @@
 """Client side of the USB recovery helper: ask SYSTEM for one of two fixed repairs.
 
-The app never runs elevated. Two steps of the pipe-stall recovery ladder need
-administrator rights on Windows: restarting Apple Mobile Device Service and
-restarting the iPhone's USB device node (``pnputil /restart-device``). Those
+The app never runs elevated. Two repairs need administrator rights on Windows:
+restarting Apple Mobile Device Service and reconnecting the iPhone's USB port
+(``restart-usb-device``). Both switch on an iPhone that is disabled in Windows
+first; neither ever disables it. Those
 run inside a small on-demand scheduled task that the installer registers ONCE,
 with the user's consent through UAC (``scripts\\install_windows.ps1
 -InstallUsbHelper``). It runs as SYSTEM, has no trigger, and executes a script
@@ -45,7 +46,7 @@ SCRIPT_NAME = "usb_helper.ps1"
 CONFIG_NAME = "config.json"
 REQUESTS_DIR = "requests"
 RESULTS_DIR = "results"
-HELPER_VERSION = 1
+HELPER_VERSION = 4
 SOURCE_SCRIPT = Path(__file__).resolve().parent / SCRIPT_NAME
 INSTALL_HINT = ("run  powershell -NoProfile -ExecutionPolicy Bypass -File scripts\\install_windows.ps1 -InstallUsbHelper  "
                 "in the app folder and accept the administrator prompt once")

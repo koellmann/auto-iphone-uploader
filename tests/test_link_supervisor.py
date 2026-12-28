@@ -341,7 +341,7 @@ class RunnerOwnershipTests(unittest.TestCase):
             runner.tunnel_entry = lambda: {"udid": "X", "address": "fd11::1", "rsdPort": 1, "userspaceTun": True}
             runner.route_ok = lambda timeout=15: True
             runner.activity_landed = lambda: False
-            runner.helper_available = lambda refresh=False: False
+            runner.helper_status = lambda refresh=False: (False, False)
             runner.viewer_running = lambda: False
             with mock.patch.object(device, "proc_status", lambda name: asked.append(name) or "running"):
                 decision = runner.tick()
@@ -490,22 +490,21 @@ class ExternalTunnelRunnerTests(unittest.TestCase):
     def test_kernel_mode_rejects_a_userspace_tunnel_entry(self):
         from unittest import mock
 
-        userspace = ('{"address":"fd11::1","rsdPort":54176,"udid":"X","userspaceTun":true,"userspaceTunPort":60107}')
-        kernel = '{"address":"fd11::1","rsdPort":54176,"udid":"X","userspaceTun":false}'
-        with TemporaryDirectory() as tmp:
+        from video_drop import link_probe
+
+        entry = {"address": "fd11::1", "rsdPort": 54176, "udid": "X"}
+        listed = {}
+        with TemporaryDirectory() as tmp, \
+                mock.patch.object(link_probe, "tunnel_daemon_entries", lambda timeout: ("ok", 1, [listed])):
             runner = self.runner(Path(tmp), tunnel_mode="kernel")
-            fake = type("P", (), {"stdout": userspace, "stderr": ""})()
-            with mock.patch.object(runner, "_ios", lambda args, timeout: fake):
-                self.assertIsNone(runner.tunnel_entry())
+            listed.update(entry, userspaceTun=True, userspaceTunPort=60107)
+            self.assertIsNone(runner.tunnel_entry())
             self.assertIn("listed tunnel is userspace", runner.mode_mismatch)
-            fake.stdout = kernel
-            with mock.patch.object(runner, "_ios", lambda args, timeout: fake):
-                self.assertEqual(runner.tunnel_entry()["rsdPort"], 54176)
+            listed.update(userspaceTun=False)
+            self.assertEqual(runner.tunnel_entry()["rsdPort"], 54176)
             self.assertEqual(runner.mode_mismatch, "")
             # And the default mode rejects a kernel entry the same way.
-            default = self.runner(Path(tmp))
-            with mock.patch.object(default, "_ios", lambda args, timeout: fake):
-                self.assertIsNone(default.tunnel_entry())
+            self.assertIsNone(self.runner(Path(tmp)).tunnel_entry())
 
     def test_listening_probe_targets_the_right_end(self):
         from unittest import mock

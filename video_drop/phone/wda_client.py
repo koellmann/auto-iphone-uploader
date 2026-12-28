@@ -258,6 +258,41 @@ def _append_activity(summary: str) -> None:
         pass  # the feed must never break a phone action
 
 
+# Seconds one request may take, by what it asks. WDA serves one request at a time and cannot be told to drop one,
+# so a short limit does not free it; it frees the caller to use another way (go-ios) or to ask for help. The
+# limits are at least twice the slowest answer of 8,900 logged requests (elements 6.1s, tree 5.1s, screenshot
+# 0.9s, the cheap reads 0.5s). Gestures keep the client's own limit: a session from before a display sleep
+# answers its first one after 16.25s.
+_CHEAP_READS = ("/status", "/orientation", "/window/size", "/wda/locked", "/screenshot")
+_CHEAP_LIMIT, _READ_LIMIT = 6.0, 15.0
+_RECHECK_LIMIT = 3.0
+_RETRY_PAUSE = 1.0
+# base_url -> when a request there got no answer; the next one asks /status first instead of queueing behind it.
+_silent: dict[str, float] = {}
+
+
+def is_silent(base_url: str) -> bool:
+    """A request to this driver got no answer a moment ago, and none since."""
+    return time.monotonic() - _silent.get(base_url.rstrip("/"), float("-inf")) < 10.0
+
+
+@contextmanager
+def _long_request(seconds: float):
+    """Tell the link supervisor that the driver is busy by nature until then, not held by a frozen app."""
+    marker = config.STATE_DIR / "long-request"
+    try:
+        marker.write_text(str(time.time() + seconds), encoding="utf-8")
+    except OSError:
+        pass
+    try:
+        yield
+    finally:
+        try:
+            marker.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 class WDAClient:
     def __init__(self, base_url: str = config.WDA_URL, timeout: float = 30.0):
         self.base_url = base_url.rstrip("/")
@@ -277,6 +312,46 @@ class WDAClient:
 
     # ---- plumbing ----------------------------------------------------------
 
+    def _limit(self, method: str, path: str, payload: dict | None) -> float:
+        if path.endswith("/wda/keys"):
+            return self.timeout + len((payload or {}).get("value") or []) / max(config.WDA_TYPING_FREQ, 1)
+        if path.endswith(_CHEAP_READS):
+            return min(self.timeout, _CHEAP_LIMIT)
+        if method == "GET" or path.endswith("/elements"):
+            return min(self.timeout, _READ_LIMIT)
+        return self.timeout
+
+    def _send(self, method: str, path: str, payload: dict | None, limit: float):
+        """One HTTP request. A read the port forward dropped is asked once more; nothing else is ever repeated."""
+        try:
+            return self._http.request(method, self.base_url + path, json=payload, timeout=limit)
+        except requests.Timeout:
+            _silent[self.base_url] = time.monotonic()
+            raise
+        except requests.ConnectionError:
+            if method != "GET" or path == "/status":
+                raise
+        time.sleep(_RETRY_PAUSE)
+        return self._http.request(method, self.base_url + path, json=payload, timeout=limit)
+
+    def _check_silent(self, method: str, path: str) -> None:
+        """After an unanswered request: one short look instead of a place in the queue behind it.
+
+        An action refused here was never sent, so it can not land later on another screen."""
+        if path == "/status" or self.base_url not in _silent:
+            return
+        started = time.monotonic()
+        try:
+            self._http.request("GET", self.base_url + "/status", timeout=min(self.timeout, _RECHECK_LIMIT))
+        except requests.Timeout as exc:
+            _log_op(method, path, started, "not sent")
+            raise WDATimeout(f"{method} {path}: not sent, WebDriverAgent still works on an earlier request it did "
+                             "not answer. The phone link supervisor frees it; scripts ask it via "
+                             "phone_link.recover().") from exc
+        except requests.RequestException:
+            pass  # the request itself reports a driver that is gone
+        _silent.pop(self.base_url, None)
+
     def _request(self, method: str, path: str, payload: dict | None = None) -> Any:
         # Kill switch: every phone-changing call funnels through here as a POST.
         # GETs (perception) and session creation stay allowed so the viewer can
@@ -286,16 +361,22 @@ class WDAClient:
                 f"STOP is engaged ({stop_file()} exists). Delete the file to "
                 "allow actions again."
             )
-        url = self.base_url + path
+        self._check_silent(method, path)
+        limit = self._limit(method, path, payload)
         started = time.monotonic()
         try:
-            resp = self._http.request(method, url, json=payload, timeout=self.timeout)
+            if limit > self.timeout + 3:  # a long text: the driver is silent while it types
+                with _long_request(limit):
+                    resp = self._send(method, path, payload, limit)
+            else:
+                resp = self._send(method, path, payload, limit)
+            _silent.pop(self.base_url, None)
             _log_op(method, path, started, "ok")
         except requests.Timeout as exc:
             _log_op(method, path, started, "timeout")
             raise WDATimeout(
                 f"{method} {path}: WebDriverAgent did not answer within "
-                f"{self.timeout:g}s. If the phone is LOCKED with notifications "
+                f"{limit:g}s. If the phone is LOCKED with notifications "
                 "on the lock screen this is normal: their accessibility "
                 "snapshot hangs every gesture ~16s, which lands after the "
                 "screen re-sleeps, so lock-screen notifications cannot be "
@@ -371,7 +452,11 @@ class WDAClient:
                 if shared and shared != bad:
                     self.session_id = shared  # already replaced (unlock, or
                 else:  # another process) — adopt it
-                    self.fresh_session()
+                    try:
+                        self.fresh_session()
+                    except WDAError:
+                        self._suspect_session = bad  # still to be replaced
+                        raise
             elif time.monotonic() - self._last_gesture_ok > _SLEEP_SUSPECT_SECONDS:
                 # This client has not landed a gesture in a while, so the
                 # display may have slept and this session may be poisoned.
@@ -646,6 +731,12 @@ class WDAClient:
                 if "stale element" not in str(exc):
                     raise
         return out
+
+    def names_and_labels(self, class_chain: str) -> list[tuple[str, str]]:
+        """(name, label) of every match, for controls whose exact id is not known in advance."""
+        found = self._session_request("POST", "/elements", {"using": "class chain", "value": class_chain}) or []
+        return [tuple(str(self._session_request("GET", f"/element/{_element_id(item)}/attribute/{key}") or "")
+                      for key in ("name", "label")) for item in found]
 
     def element_value(self, element_id: str) -> str:  # noqa: vulture  (called by helpers.py)
         """The field's REAL typed contents, not its placeholder label."""

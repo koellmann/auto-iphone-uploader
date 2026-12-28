@@ -17,8 +17,27 @@ never does, and how to check the code you run is the code published here.
 - The app's network calls at run time go only to programs on the same
   computer: the local Ollama model server (`127.0.0.1:11434` by default) and
   the phone link on `127.0.0.1:8100`. `tests/test_security_claims.py` fails
-  the build if code gains any other address. The one exception is the
-  optional LocalSend receiver below, which is off until you switch it on.
+  the build if code gains any other address. The exceptions are the optional
+  LocalSend receiver and the optional uploads from this PC below; both are off
+  until you turn them on.
+- The optional **uploads from this PC** (`video_drop/direct/`,
+  [docs/direct-uploads.md](docs/direct-uploads.md)) start working only after
+  you run `scripts/direct_upload.py signin`. For the accounts you sign in, the
+  app then talks to the official APIs of the platform, over HTTPS:
+  - YouTube: `oauth2.googleapis.com` and `www.googleapis.com`;
+  - Instagram: `graph.facebook.com` and `rupload.facebook.com`.
+  - The sign-in itself happens in your browser on `accounts.google.com` or
+    `www.facebook.com`. Your password never reaches this app. The page returns
+    to a listener on `127.0.0.1` that exists only while you sign in and accepts
+    only the answer to its own request.
+  - The app asks Google for two permissions: upload videos, and read your
+    YouTube account (to check the channel and read the post back). It asks Meta
+    for the permissions its Instagram publishing page lists.
+  - Tokens and your own developer app keys are kept in
+    `%LOCALAPPDATA%\AutoiPhoneUploader\direct-accounts.dpapi`, encrypted with
+    Windows DPAPI for your Windows user. They are never printed or logged.
+    `scripts/direct_upload.py signout` deletes one.
+  - The app sends the confirmed text and the video file, nothing else.
 - The optional **LocalSend receiver** (`video_drop/localsend.py`) is the one
   thing that listens beyond your own computer, so it is off by default. You
   switch it on in the iPhone view (**Get from iPhone**); the choice is saved
@@ -78,8 +97,9 @@ never does, and how to check the code you run is the code published here.
   scheduled task (`\AutoIphoneUploader\UsbRecovery`, no trigger) that runs as
   SYSTEM a script copied to `%ProgramData%\AutoIphoneUploader\usb-helper\`,
   a folder only SYSTEM and Administrators can write. It can do exactly two
-  things: restart Apple Mobile Device Service, and restart the iPhone's own
-  USB device node (`USB\VID_05AC&PID_12A8`). It takes no parameters and runs
+  things: restart Apple Mobile Device Service, and reconnect the USB port the
+  iPhone (`USB\VID_05AC&PID_12A8`) is on. Both first enable an iPhone that is
+  disabled in Windows; neither ever disables one. It takes no parameters and runs
   no command built from a request; it only acts on a request file owned by
   the account that installed it, less than 120 s old, at most once every
   30 s, and logs every accepted or refused request. The app itself never runs
@@ -164,7 +184,8 @@ never sees your Apple ID password and makes no network call. A free Apple
 ID's signature lasts 7 days; the checklist counts it down.
 
 The app never stores or reads your Apple ID, device ID or platform passwords,
-and it never uploads through a platform website.
+and it never uploads through a platform website. Uploads from this PC use the
+platforms' official APIs.
 
 ## Verify a download
 

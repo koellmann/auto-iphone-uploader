@@ -18,6 +18,7 @@ VIDEO_EXTENSIONS = {".mp4", ".mov", ".m4v", ".webm"}
 PREMIERE_INTERMEDIATE = re.compile(r"^.+\.\d+\.\d+\.m4v$", re.IGNORECASE)
 SETTLE_SECONDS = 30
 POLL_SECONDS = 3
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 def eligible(path: Path) -> bool:
@@ -51,7 +52,7 @@ def complete_video(path: Path) -> bool:
             return False
         probe = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
                                 "-show_entries", "stream=codec_type", "-of", "json", str(path)],
-                               capture_output=True, timeout=30)
+                               capture_output=True, timeout=30, creationflags=NO_WINDOW)
         if probe.returncode:
             return False
         data = json.loads(probe.stdout)
@@ -61,7 +62,7 @@ def complete_video(path: Path) -> bool:
             return False
         decode = subprocess.run(["ffmpeg", "-v", "error", "-xerror", "-i", str(path),
                                  "-map", "0:v", "-map", "0:a?", "-f", "null", "-"],
-                                capture_output=True, timeout=1800)
+                                capture_output=True, timeout=1800, creationflags=NO_WINDOW)
         after = path.stat()
         return (decode.returncode == 0 and before.st_size == after.st_size
                 and before.st_mtime_ns == after.st_mtime_ns and readable_without_writer(path))

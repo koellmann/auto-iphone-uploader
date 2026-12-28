@@ -15,7 +15,7 @@ def edits_color_mode(path: Path) -> str:
     result = subprocess.run(
         ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
          "stream=color_transfer,color_primaries,color_space", "-of", "json", str(path)],
-        capture_output=True, text=True, check=True,
+        capture_output=True, text=True, check=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     streams = json.loads(result.stdout).get("streams", [])
     if len(streams) != 1:

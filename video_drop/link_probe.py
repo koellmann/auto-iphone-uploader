@@ -39,10 +39,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
+from video_drop import TUNNEL_API_PORT
+
 USBMUX = ("127.0.0.1", 27015)
 LOCKDOWN_PORT = 62078
 WDA_PORT = 8100
-TUNNEL_API = "http://127.0.0.1:60105/tunnels"
+TUNNEL_API = f"http://127.0.0.1:{TUNNEL_API_PORT}/tunnels"
 PMD3_API = "http://127.0.0.1:49151/"
 H2_PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 H2_EMPTY_SETTINGS = b"\x00\x00\x00\x04\x00\x00\x00\x00\x00"
@@ -279,8 +281,8 @@ def power_warning(reads: list[dict], min_reads: int = 2) -> str | None:
     A phone that drains while plugged in is one heavy screen away from a brownout, so this
     fires on the SECOND negative sample (one can be a stale registry read)."""
     good = [r for r in reads if isinstance(r, dict) and "error" not in r]
-    draining = [r for r in good if r.get("IsCharging") and isinstance(r.get("InstantAmperage"), (int, float))
-                and r["InstantAmperage"] < 0]
+    draining = [r for r in good if (r.get("IsCharging") or r.get("ExternalConnected"))
+                and isinstance(r.get("InstantAmperage"), (int, float)) and r["InstantAmperage"] < 0]
     if len(draining) < min_reads:
         return None
     worst = min(r["InstantAmperage"] for r in draining)
@@ -288,8 +290,73 @@ def power_warning(reads: list[dict], min_reads: int = 2) -> str | None:
                    default=None)
     cap = f" at {capacity}% battery" if capacity is not None else ""
     return (f"The USB port cannot power the phone under load: it drained at {abs(worst)} mA while plugged in"
-            f"{cap} ({len(draining)} of {len(good)} reads). Charge it on a wall charger and use a port that "
-            "delivers more current (a CPU-attached rear port, a powered hub, or USB-C PD).")
+            f"{cap} ({len(draining)} of {len(good)} reads). Charge it on a wall charger, then use another port or a "
+            "powered hub, and look at this reading again.")
+
+
+# ---- what the cable and the port really do -----------------------------------------
+
+BLINK_DETAIL = "phone reconnected between two looks"
+RETURN_DETAIL = "phone returned to USB"
+SHORT_SECONDS = 120.0  # gone for less than this is a cable or port that let go, not a person who took the phone away
+SHORT_LOSSES = 3  # in a day; fewer can be somebody moving the phone
+ALL_LOSSES = 6  # in a day; more than a person unplugs it
+
+
+def port_report(events: list[dict], now: float | None = None, hours: float = 24.0) -> dict:
+    """How often the iPhone vanished from USB, from the supervisor's own event log.
+
+    ``{"hours", "losses", "short", "lastLoss"}``. This is the measurement that judges a cable and a port. The
+    controller's name does not: the same phone dropped on a chipset port and on a CPU port.
+    """
+    now = time.time() if now is None else now
+    losses, gone_since = [], None
+    for row in events:
+        try:
+            at = datetime.fromisoformat(row["ts"]).timestamp()
+        except (KeyError, TypeError, ValueError):
+            continue
+        if row.get("state") == "unplugged":
+            gone_since = at if gone_since is None else gone_since
+        elif str(row.get("detail") or "").startswith(BLINK_DETAIL):
+            losses.append((at, 0.0))
+            gone_since = None
+        elif gone_since is not None and "state" in row:
+            losses.append((gone_since, at - gone_since))
+            gone_since = None
+    if gone_since is not None:
+        losses.append((gone_since, now - gone_since))
+    losses = [(at, absent) for at, absent in losses if now - hours * 3600 <= at <= now]
+    last = datetime.fromtimestamp(losses[-1][0]).astimezone().isoformat(timespec="seconds") if losses else ""
+    return {"hours": hours, "losses": len(losses), "short": sum(absent <= SHORT_SECONDS for _, absent in losses),
+            "lastLoss": last}
+
+
+def port_warning(report: dict | None) -> str | None:
+    if not report or (report.get("short", 0) < SHORT_LOSSES and report.get("losses", 0) < ALL_LOSSES):
+        return None
+    return (f"The iPhone vanished from USB {report['losses']} times in the last {report['hours']:g} hours. "
+            "Try another cable first, then another port without a hub")
+
+
+def recent_events(path: Path, size: int = 600_000) -> list[dict]:
+    """The newest events of a JSON-lines log, reading at most ``size`` bytes from its end."""
+    try:
+        with path.open("rb") as handle:
+            handle.seek(0, 2)
+            handle.seek(max(0, handle.tell() - size))
+            lines = handle.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return []
+    rows = []
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict):
+            rows.append(row)
+    return rows
 
 
 # ---- the recorder -----------------------------------------------------------------

@@ -64,9 +64,9 @@ def unique_path(folder: Path, name: str) -> Path:
     return candidate
 
 
-# NOTE: the nested shape of ``ios fsync tree`` is UNVERIFIED (no phone was attached). This reads
-# depth from the characters before "|-" (any run of pipes, spaces and tabs), so it takes both an
-# indented recursive tree and the flat one the app folder is known to print. Confirm on a phone.
+# Depth comes from the characters before "|-" (any run of pipes, spaces and tabs), so this takes an
+# indented recursive tree and the flat one the app folder prints. go-ios 1.3.2 lists the camera roll
+# recursively WITHOUT indents, which this cannot place: parse_camera_roll reads that one.
 TREE_LINE = re.compile(r"^([| \t]*)\|-(.+)$")
 
 
@@ -99,6 +99,28 @@ def parse_tree_paths(output: str) -> tuple[list[str], list[str]]:
     return files, [f["path"] for f in folders if not f["children"]]
 
 
+def parse_camera_roll(output: str) -> list[str]:
+    """Files of the ``NNNAPPLE`` folders as "108APPLE/IMG_1.MOV".
+
+    Reads go-ios 1.3.2's recursive listing without indents; an indented one returns nothing and
+    is left to parse_tree_paths. Those folders hold only files, so each file
+    line belongs to the last folder line. Files under any other folder (.MISC) are not camera roll.
+    """
+    if re.search(r"^[| \t]+\|-", output, re.MULTILINE):
+        return []
+    files, folder = [], ""
+    for line in output.splitlines():
+        match = TREE_LINE.match(line.rstrip())
+        if not match:
+            continue
+        name = match.group(2)
+        if name.endswith("/"):
+            folder = name.rstrip("/") if re.fullmatch(r"\d{3}APPLE", name.rstrip("/")) else ""
+        elif folder:
+            files.append(f"{folder}/{name}")
+    return files
+
+
 def sort_key(entry: dict) -> tuple[int, int, str]:
     """Newer first when sorted in reverse: higher folder number, then higher IMG number."""
     folder = re.match(r"(\d+)", posixpath.basename(posixpath.dirname(entry["path"])))
@@ -128,7 +150,8 @@ class Phone:
         return files
 
     def camera_roll(self) -> list[dict]:
-        entries = [entry_for(f"{CAMERA_ROLL}/{rel}", "camera roll") for rel in self.tree(CAMERA_ROLL)]
+        files = parse_camera_roll(self.fsync("tree", f"--path={CAMERA_ROLL}")) or self.tree(CAMERA_ROLL)
+        entries = [entry_for(f"{CAMERA_ROLL}/{rel}", "camera roll") for rel in files]
         return sorted(entries, key=sort_key, reverse=True)
 
     def app_folder(self) -> list[dict]:

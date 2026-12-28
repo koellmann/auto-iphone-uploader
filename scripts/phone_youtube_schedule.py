@@ -40,7 +40,6 @@ from video_drop import native_schedule as ns  # noqa: E402
 from video_drop.accounts import load_targets  # noqa: E402
 from video_drop.core import Store  # noqa: E402
 from video_drop.phone_manifest import youtube_input  # noqa: E402
-from video_drop.phone_ui import youtube_identity  # noqa: E402
 from video_drop.screens.labels import Labels  # noqa: E402
 from video_drop.screens.matcher import MatchError, find, identify  # noqa: E402
 from video_drop.screens.model import load_maps  # noqa: E402
@@ -118,7 +117,7 @@ def check_phone_date(items, zone, now: datetime) -> None:
     year = int(shown.split()[-1])
     today = ns.phone_today((e.label for e in items), year)
     if today is not None and today != now.astimezone(zone).date():
-        raise Stop("The iPhone's date differs from the app's time zone; set both to the same zone. "
+        raise yt.NeedsOwner("The iPhone's date differs from the app's time zone; set both to the same zone. "
                    "Nothing was scheduled")
 
 
@@ -234,56 +233,44 @@ def run(release: str | int, db: Path, *, commit: bool = False, now=None) -> dict
         data, moment = release_input(store, int(release), clock())
         zone = store.time_zone()
         yt.connect_sidetap()
-        for attempt in range(3):
+        yt.wake(yt.phone, "YouTube")
+
+        def work(attempt) -> tuple:
+            with yt.busy("YouTube schedule", 900):
+                yt.layout(refresh=True)
+                yt.ensure_youtube_channel(data["expectedAccount"], by_tabs=attempt.failed_in("youtube_account"))
+                yt.open_source_file(data)
+                yt.repair.composer_opened(BUNDLE, data["releaseId"])
+                yt.prepare_youtube(data)
+                shown = enter_slot(moment, zone, clock())
+                if not commit:
+                    return shown, None
+                button = yt.final_button(data["expectedAccount"])
+                if yt.phone.current_app().get("bundleId") != BUNDLE:
+                    raise Stop("YouTube left the foreground before Upload Short")
+                return shown, button
+
+        with yt.run_guards(yt.phone, store.phone_checks()):
+            shown, upload = yt.prepare_run(work, app="YouTube", bundles=(BUNDLE,), store=store,
+                                           release_id=data["releaseId"], platform="youtube")
+            result = {"releaseId": data["releaseId"], "account": data["expectedAccount"],
+                      "slot": moment.isoformat(), "shown": shown}
+            if not commit:
+                return {"kind": "ready", **result}
+            if moment - MIN_LEAD <= clock().astimezone(moment.tzinfo):
+                raise yt.NeedsOwner("The slot is now too close to submit; reserve a later one. Nothing was scheduled")
+            store.mark_unconfirmed(data["releaseId"], "youtube", expected_revision=data["revisionHash"])
             try:
-                yt.phone.unlock()
-                with yt.busy("YouTube schedule", 900), yt.run_guards(yt.phone, store.phone_checks()):
-                    yt.layout(refresh=True)
-                    yt.ensure_youtube_channel(data["expectedAccount"])
-                    yt.open_source_file(data)
-                    yt.prepare_youtube(data)
-                    shown = enter_slot(moment, zone, clock())
-                    result = {"releaseId": data["releaseId"], "account": data["expectedAccount"],
-                              "slot": moment.isoformat(), "shown": shown}
-                    if not commit:
-                        return {"kind": "ready", **result}
-                    if moment - MIN_LEAD <= clock().astimezone(moment.tzinfo):
-                        raise Stop("The slot is now too close to submit; reserve a later one. Nothing was scheduled")
-                    labels = [row["text"] for row in yt.screen() if row.get("text")]
-                    if youtube_identity(labels) != data["expectedAccount"].casefold():
-                        raise Stop("YouTube channel changed before Upload Short")
-                    if yt.phone.current_app().get("bundleId") != BUNDLE:
-                        raise Stop("YouTube left the foreground before Upload Short")
-                    upload = yt.matches("Upload Short")
-                    if len(upload) != 1:
-                        raise Stop("Upload Short button is missing or ambiguous")
-                    store.mark_unconfirmed(data["releaseId"], "youtube", expected_revision=data["revisionHash"])
-                    with yt.busy("YouTube upload", 30, linger=yt.upload_linger(data.get("sizeBytes", 0))):
-                        yt.note_upload(yt.YOUTUBE_BUNDLE, yt.upload_linger(data.get("sizeBytes", 0)) * 3)
-                        yt.phone.tap(upload[0]["x"], upload[0]["y"])
-                        # Same as Post now: a scheduled Short still has to finish uploading in front.
-                        if yt.wait_for_upload(data.get("sizeBytes", 0)):
-                            yt.clear_upload(yt.YOUTUBE_BUNDLE)
-                    # TODO(receipt): YouTube's scheduled list (You > Your videos, or Studio) is not
-                    # recorded yet; until it is, a native read-back cannot mark this "scheduled".
-                    return {"kind": "unconfirmed", **result,
-                            "message": "Schedule submitted with Upload Short; YouTube's scheduled-video "
-                                       "receipt is not mapped yet, so check the channel's scheduled videos "
-                                       "before any retry"}
-            except Exception as exc:
-                if not isinstance(exc, yt.WDAError):
-                    raise
-                destination = next(d for d in store.release(data["releaseId"])["destinations"]
-                                   if d["platform"] == "youtube")
-                if destination["status"] == "unconfirmed":
-                    raise Stop("YouTube final tap is uncertain; check the channel before any retry") from exc
-                if attempt == 2:
-                    raise Stop(f"Phone link failed after 3 preparation attempts: {exc}") from exc
-                yt.stage("recover_phone_link")
-                if not yt.recover_link():
-                    raise Stop("The phone link could not be restored; nothing was scheduled") from exc
-                time.sleep(1)
-    raise Stop("YouTube schedule preparation did not finish")
+                # Same as Post now: a scheduled Short still has to finish uploading in front.
+                yt.submit_upload(upload, data)
+            except yt.PhoneUploadError as exc:
+                raise Stop(str(exc)) from exc
+            # TODO(receipt): YouTube's scheduled list (You > Your videos, or Studio) is not
+            # recorded yet; until it is, a native read-back cannot mark this "scheduled".
+            return {"kind": "unconfirmed", **result,
+                    "message": "Schedule submitted with Upload Short; YouTube's scheduled-video "
+                               "receipt is not mapped yet, so check the channel's scheduled videos "
+                               "before any retry"}
 
 
 def main() -> int:
